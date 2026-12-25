@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiveKit PROOF — Listener (test)</title>
+<style>
+  body { font-family: sans-serif; margin: 2em; max-width: 40em; }
+  #state { font-size: 1.3em; font-weight: bold; padding: .5em; border: 2px solid #888; }
+  #hearing { font-size: 1.2em; padding: .5em; margin-top: .5em; }
+  button { font-size: 1.1em; padding: .5em 1em; }
+  #log { white-space: pre-wrap; font-size: .85em; color: #444; margin-top: 1em; }
+</style>
+</head>
+<body>
+<h1>Listener — test</h1>
+<p>This page joins the LiveKit room as a listener (it cannot publish) and plays
+whatever the publisher is sending. PROOF page only — not the station listen page.</p>
+<p id="state">Not connected</p>
+<p id="hearing">Not listening yet</p>
+<button id="startBtn">Start listening</button>
+<div id="audioBox"></div>
+<div id="log"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var wsUrl = params.get('ws');
+  var token = params.get('token');
+  var stateEl = document.getElementById('state');
+  var hearingEl = document.getElementById('hearing');
+  var logEl = document.getElementById('log');
+  var startBtn = document.getElementById('startBtn');
+  var audioBox = document.getElementById('audioBox');
+
+  function log(msg) {
+    logEl.textContent += new Date().toLocaleTimeString() + '  ' + msg + '\n';
+  }
+  function setState(msg) { stateEl.textContent = msg; log(msg); }
+
+  if (!wsUrl || !token) {
+    setState('Missing ws or token in the URL. Open this page as: listen.html?ws=ws://SERVER:7880&token=TOKEN');
+    startBtn.disabled = true;
+    return;
+  }
+
+  var LK = window.LivekitClient;
+  var room = new LK.Room();
+  var hearingCount = 0;
+
+  room.on(LK.RoomEvent.ConnectionStateChanged, function (s) {
+    setState('Connection: ' + s);
+  });
+  room.on(LK.RoomEvent.ParticipantConnected, function (p) {
+    log('Participant joined: ' + p.identity);
+  });
+  room.on(LK.RoomEvent.ParticipantDisconnected, function (p) {
+    log('Participant left: ' + p.identity);
+  });
+  room.on(LK.RoomEvent.TrackSubscribed, function (track, pub, participant) {
+    log('Subscribed to ' + track.kind + ' from ' + participant.identity);
+    if (track.kind === LK.Track.Kind.Audio) {
+      var el = track.attach();
+      el.autoplay = true;
+      audioBox.appendChild(el);
+      hearingCount++;
+      hearingEl.textContent = 'LISTENING — receiving audio from ' + participant.identity +
+        '. You should hear the publisher now.';
+    }
+  });
+  room.on(LK.RoomEvent.TrackUnsubscribed, function (track, pub, participant) {
+    log('Unsubscribed from ' + track.kind + ' of ' + participant.identity);
+    track.detach().forEach(function (el) { el.remove(); });
+    if (track.kind === LK.Track.Kind.Audio) {
+      hearingCount = Math.max(0, hearingCount - 1);
+      if (hearingCount === 0) hearingEl.textContent = 'Connected, but no audio is being published right now.';
+    }
+  });
+  room.on(LK.RoomEvent.Disconnected, function () {
+    setState('Disconnected');
+    hearingEl.textContent = 'Not listening';
+  });
+
+  startBtn.addEventListener('click', async function () {
+    startBtn.disabled = true;
+    try {
+      setState('Connecting to ' + wsUrl + ' ...');
+      await room.connect(wsUrl, token);
+      await room.startAudio(); // satisfies browser autoplay rules
+      setState('Connected as listener: ' + room.localParticipant.identity);
+      if (hearingCount === 0) {
+        hearingEl.textContent = 'Connected. Waiting for the publisher to go live...';
+      }
+    } catch (e) {
+      setState('FAILED: ' + (e && e.message ? e.message : e));
+      startBtn.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>

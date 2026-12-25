@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiveKit PROOF — Publisher (studio test)</title>
+<style>
+  body { font-family: sans-serif; margin: 2em; max-width: 40em; }
+  #state { font-size: 1.3em; font-weight: bold; padding: .5em; border: 2px solid #888; }
+  #meterWrap { width: 100%; height: 24px; border: 1px solid #888; margin-top: 1em; }
+  #meter { height: 100%; width: 0%; background: #2a9d2a; }
+  button { font-size: 1.1em; padding: .5em 1em; margin-right: .5em; }
+  #log { white-space: pre-wrap; font-size: .85em; color: #444; margin-top: 1em; }
+</style>
+</head>
+<body>
+<h1>Publisher — studio test</h1>
+<p>This page connects to a LiveKit room and publishes this device's microphone.
+It is a PROOF page only — not the station studio.</p>
+<p id="state">Not connected</p>
+<button id="startBtn">Start microphone &amp; go live</button>
+<button id="muteBtn" disabled>Mute</button>
+<div id="meterWrap"><div id="meter"></div></div>
+<p>Speak: the green bar should move. That is your mic reaching this page;
+the listener page hearing you is the real proof.</p>
+<div id="log"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var wsUrl = params.get('ws');
+  var token = params.get('token');
+  var stateEl = document.getElementById('state');
+  var logEl = document.getElementById('log');
+  var startBtn = document.getElementById('startBtn');
+  var muteBtn = document.getElementById('muteBtn');
+  var meterEl = document.getElementById('meter');
+
+  function log(msg) {
+    var line = new Date().toLocaleTimeString() + '  ' + msg;
+    logEl.textContent += line + '\n';
+  }
+  function setState(msg) { stateEl.textContent = msg; log(msg); }
+
+  if (!wsUrl || !token) {
+    setState('Missing ws or token in the URL. Open this page as: publish.html?ws=ws://SERVER:7880&token=TOKEN');
+    startBtn.disabled = true;
+    return;
+  }
+
+  var LK = window.LivekitClient;
+  var room = new LK.Room();
+  var muted = false;
+  var meterTimer = null;
+
+  room.on(LK.RoomEvent.ConnectionStateChanged, function (s) {
+    setState('Connection: ' + s);
+  });
+  room.on(LK.RoomEvent.Disconnected, function () {
+    setState('Disconnected');
+    muteBtn.disabled = true;
+  });
+
+  function startMeter(track) {
+    try {
+      var ctx = new (window.AudioContext || window.webkitAudioContext)();
+      var src = ctx.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
+      var analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      var data = new Uint8Array(analyser.frequencyBinCount);
+      meterTimer = setInterval(function () {
+        analyser.getByteTimeDomainData(data);
+        var peak = 0;
+        for (var i = 0; i < data.length; i++) {
+          var v = Math.abs(data[i] - 128) / 128;
+          if (v > peak) peak = v;
+        }
+        meterEl.style.width = Math.min(100, Math.round(peak * 140)) + '%';
+      }, 100);
+    } catch (e) {
+      log('Meter unavailable: ' + e.message);
+    }
+  }
+
+  startBtn.addEventListener('click', async function () {
+    startBtn.disabled = true;
+    try {
+      setState('Connecting to ' + wsUrl + ' ...');
+      await room.connect(wsUrl, token);
+      setState('Connected — enabling microphone...');
+      await room.localParticipant.setMicrophoneEnabled(true);
+      setState('LIVE — microphone is publishing. Identity: ' + room.localParticipant.identity);
+      muteBtn.disabled = false;
+      var pub = room.localParticipant.getTrackPublication(LK.Track.Source.Microphone);
+      if (pub && pub.track) startMeter(pub.track);
+    } catch (e) {
+      setState('FAILED: ' + (e && e.message ? e.message : e));
+      startBtn.disabled = false;
+    }
+  });
+
+  muteBtn.addEventListener('click', async function () {
+    muted = !muted;
+    await room.localParticipant.setMicrophoneEnabled(!muted);
+    muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+    setState(muted ? 'Connected — microphone MUTED' : 'LIVE — microphone is publishing');
+  });
+})();
+</script>
+</body>
+</html>
