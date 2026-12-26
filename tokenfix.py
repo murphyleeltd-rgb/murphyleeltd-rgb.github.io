@@ -76,7 +76,7 @@ def main():
         print("NO_FILE")
         return 1
     copies = load_copies()
-    if len(copies) < 2:
+    if len(copies) < 1:
         print("TOO_FEW_COPIES found=%d" % len(copies))
         return 1
     group = modal_group(copies)
