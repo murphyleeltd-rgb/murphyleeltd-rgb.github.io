@@ -1,5 +1,6 @@
 import collections, sys
 lines = [l.strip() for l in open('/root/keyparts.txt') if l.strip()]
+lines = ['sk_live_' + l[8:] if l.startswith('sk-live-') else l for l in lines]
 lines = [l for l in lines if l.startswith('sk_live_')]
 if len(lines) < 3:
     print('NOT ENOUGH COPIES:', len(lines)); sys.exit(1)
