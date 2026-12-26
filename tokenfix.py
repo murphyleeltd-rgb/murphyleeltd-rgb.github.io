@@ -21,8 +21,10 @@ MAX_DISAGREE = 5
 
 
 def load_copies():
+    import re
+
     with open(SRC, "r", errors="replace") as fh:
-        lines = [ln.strip().strip("\r").strip("^") for ln in fh]
+        lines = [re.sub(r"[^A-Za-z0-9]", "", ln) for ln in fh]
     return [ln for ln in lines if len(ln) >= 50]
 
 
