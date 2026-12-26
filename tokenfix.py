@@ -79,6 +79,17 @@ def main():
     if len(copies) < 1:
         print("TOO_FEW_COPIES found=%d" % len(copies))
         return 1
+    for c in copies:
+        for form in (c, c.swapcase()):
+            if check(form):
+                with open(DST, "w") as fh:
+                    fh.write(form + "\n")
+                os.chmod(DST, 0o600)
+                print(
+                    "TOKEN_OK copies=%d diffs=0 tried_len=%d"
+                    % (len(copies), len(form))
+                )
+                return 0
     group = modal_group(copies)
     cands, ndis = candidates(group)
     if cands is None:
