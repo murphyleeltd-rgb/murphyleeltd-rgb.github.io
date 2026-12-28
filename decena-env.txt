@@ -1,0 +1,34 @@
+# Decena shop — standalone server environment.
+#
+# Copy this file to ".env" ON THE SERVER and fill in the owner values
+# there. This example carries no real values, and real values must never
+# be written into this folder — the filled-in .env lives only on the
+# owners' server, readable only by the shop service.
+
+# The shop's own public web address, no trailing slash. Used for the
+# invoice payment links customers receive and for Stripe's return
+# addresses after checkout.
+SHOP_PUBLIC_URL=https://shop.mleetalk.com
+
+# Ports (the defaults match the prepared nginx config: the shop on 8330,
+# the Stripe payment module on 8323, both behind nginx on the server).
+SHOP_PORT=8330
+STRIPE_MODULE_PORT=8323
+STRIPE_MODULE_URL=http://127.0.0.1:8323
+
+# Stripe — Madam's own Decena Stripe account. TEST keys first; live keys
+# only on her explicit word, at the go-live sitting. The full secret key
+# lives ONLY here in the server environment — never in the shop database
+# and never typed into the shop's Admin page (that page keeps its
+# last-4-only record, exactly as today).
+STRIPE_SECRET_KEY=
+STRIPE_PUBLISHABLE_KEY=
+STRIPE_WEBHOOK_SECRET=
+
+# Admin AI help box — its own model connection (optional). Until
+# AI_API_KEY and AI_MODEL are set, the box shows a plain "not connected
+# on this server yet" message and changes nothing; the Prices page works
+# without it.
+AI_API_KEY=
+AI_MODEL=
+# AI_API_BASE_URL=https://api.anthropic.com
