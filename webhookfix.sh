@@ -4,6 +4,7 @@
 # Prints only a match count, never the value. Deletes the capture file.
 set -e
 W=$(head -n 1 /tmp/w.txt | tr -d ' \t\r')
+case "$W" in whsec-*) W="whsec_${W#whsec-}" ;; esac
 if [ -z "$W" ]; then echo "EMPTY - STOP"; exit 1; fi
 case "$W" in whsec_*) ;; *) echo "NOT-A-WEBHOOK-SECRET - STOP"; exit 1;; esac
 echo "LEN: ${#W}"
