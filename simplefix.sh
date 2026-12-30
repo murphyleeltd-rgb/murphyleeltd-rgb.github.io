@@ -27,6 +27,13 @@
 #   Staff side: queue number per order in arrival order, a Collection
 #   badge, the checkout address on the order card, and staff quick
 #   search now also matches RECEIPT numbers.
+#   Auto-account (added 2026-12-30 evening, owner's instruction): a
+#   guest who adds an email that is not already on an account gets an
+#   account created at checkout — active straight away (no approval
+#   step exists in this shop) — with the order, invoice, payments and
+#   receipts linked to it. The password is random and unknown; the
+#   customer claims the account via Forgot password. Guest payment
+#   routes keep recognising guest-placed orders after linking.
 #   Way 2 and the Regular mark from paynowfix are untouched, as is the
 #   payfix2 webhook fallback.
 #
@@ -54,676 +61,10 @@ done
 [ -f data/shop.db ] && cp data/shop.db data/shop.db.bak-simple && echo "backed up data/shop.db"
 
 cat > /tmp/simple.patch <<'PATCHEOF'
-diff -ruN a/server/src/actions.ts b/server/src/actions.ts
---- a/server/src/actions.ts	2026-12-30 18:38:38.057401496 +0000
-+++ b/server/src/actions.ts	2026-12-30 18:38:38.069401496 +0000
-@@ -125,6 +125,11 @@
- 
- const CUTTING_PENCE = 200; // £2 per box
- const FREE_DELIVERY_OVER_PENCE = 10000; // free delivery on orders over £100
-+// Simple Flow (2026-12-30): the default delivery charge for a town with
-+// no staff-set charge of its own — £10. Madam can set a different charge
-+// per town in the Shop settings (shop_settings.delivery_charges); a
-+// Collection order never has a delivery charge.
-+const DEFAULT_DELIVERY_CHARGE_PENCE = 1000; // £10
- const WHATSAPP_NUMBER = "447506422783";
- const TOWNS = [
-   "Ipswich",
-@@ -1688,6 +1693,99 @@
-   return inserted;
- }
- 
-+// ---------------------------------------------------------------------------
-+// Simple Flow shop settings (2026-12-30): the single shop_settings row —
-+// Madam's collection address, her delivery day/time wording, and the
-+// per-town delivery charges. Same single-row settings pattern as the
-+// WhatsApp / email settings.
-+// ---------------------------------------------------------------------------
-+
-+type ShopSettingsRow = typeof schema.shopSettings.$inferSelect;
-+
-+async function ensureShopSettings(ctx: Ctx): Promise<ShopSettingsRow> {
-+  const db = ctx.db<typeof schema>();
-+  const [existing] = await db.select().from(schema.shopSettings).limit(1);
-+  if (existing) return existing;
-+  const [inserted] = await db.insert(schema.shopSettings).values({}).returning();
-+  if (!inserted) throw new Error("Shop settings could not be prepared.");
-+  return inserted;
-+}
-+
-+// The stored charges are a JSON map of town -> pence. Anything unreadable
-+// or missing falls back to the default charge, town by town — a bad
-+// settings value must never break checkout.
-+function deliveryChargesMap(row: ShopSettingsRow): Record<string, number> {
-+  let parsed: unknown = null;
-+  try {
-+    parsed = JSON.parse(row.deliveryCharges) as unknown;
-+  } catch {
-+    parsed = null;
-+  }
-+  const map: Record<string, number> = {};
-+  for (const town of TOWNS) {
-+    const raw =
-+      parsed !== null && typeof parsed === "object"
-+        ? (parsed as Record<string, unknown>)[town]
-+        : undefined;
-+    map[town] =
-+      typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 100000
-+        ? raw
-+        : DEFAULT_DELIVERY_CHARGE_PENCE;
-+  }
-+  return map;
-+}
-+
-+const shopSettingsSchema = z.object({
-+  collectionAddress: z.string(),
-+  deliveryInfo: z.string(),
-+  deliveryCharges: z.array(z.object({ town: z.string(), chargePence: z.number() })),
-+  freeDeliveryOverPence: z.number(),
-+  defaultDeliveryChargePence: z.number(),
-+});
-+
-+function toShopSettings(
-+  row: ShopSettingsRow,
-+): z.infer<typeof shopSettingsSchema> {
-+  const map = deliveryChargesMap(row);
-+  return {
-+    collectionAddress: row.collectionAddress,
-+    deliveryInfo: row.deliveryInfo,
-+    deliveryCharges: TOWNS.map((town) => ({
-+      town,
-+      chargePence: map[town] ?? DEFAULT_DELIVERY_CHARGE_PENCE,
-+    })),
-+    freeDeliveryOverPence: FREE_DELIVERY_OVER_PENCE,
-+    defaultDeliveryChargePence: DEFAULT_DELIVERY_CHARGE_PENCE,
-+  };
-+}
-+
-+// The ONE delivery-charge rule for the simple checkout, used by guest
-+// and signed-in order placement alike: Collection is always £0; a
-+// delivery order over the free-delivery threshold is £0; anything else
-+// pays its town's charge (default £10). Never null — the customer sees
-+// the full total, delivery included, BEFORE they pay.
-+function simpleDeliveryPence(args: {
-+  fulfilment: string;
-+  deliveryTown: string;
-+  goodsPence: number;
-+  charges: Record<string, number>;
-+}): number {
-+  if (args.fulfilment === "collection") return 0;
-+  if (args.goodsPence > FREE_DELIVERY_OVER_PENCE) return 0;
-+  return args.charges[args.deliveryTown] ?? DEFAULT_DELIVERY_CHARGE_PENCE;
-+}
-+
-+// Phone comparison for the Find-my-receipt lookup: digits only, with a
-+// UK trunk/country-code normalisation so "07506…", "+44 7506…" and
-+// "447506…" all match the number on the order.
-+function normalisePhoneDigits(value: string): string {
-+  let digits = value.replace(/\D/g, "");
-+  if (digits.startsWith("44") && digits.length >= 12) {
-+    digits = `0${digits.slice(2)}`;
-+  }
-+  return digits;
-+}
-+
- async function ensureEmailAddresses(ctx: Ctx): Promise<EmailAddressRow[]> {
-   const db = ctx.db<typeof schema>();
-   const existing = await db
-@@ -2166,6 +2264,22 @@
-   // this order is marked Regular by staff/Admin, so staff see a Regular
-   // badge on the order. Guests are never Regulars.
-   customerIsRegular: z.boolean(),
-+  // Simple Flow (2026-12-30): the order's place in the staff queue —
-+  // 1, 2, 3 … in arrival order across all orders (0 when the caller did
-+  // not compute it). Madam matches a collecting customer by this number,
-+  // by the customer's name, by the order reference or by the receipt
-+  // number.
-+  queueNumber: z.number(),
-+  // "delivery" or "collection" (Simple Flow): collection orders carry a
-+  // Collection badge on the staff side and no delivery charge.
-+  fulfilment: z.string(),
-+  // The address the customer gave at checkout for THIS order (a guest's
-+  // guestAddress, or a signed-in customer's deliveryAddress; "" when the
-+  // order predates the Simple Flow — staff then use the account address).
-+  orderAddress: z.string(),
-+  // The latest receipt number issued for this order (RCT-…), or null
-+  // until a payment has been made and a receipt issued.
-+  receiptNumber: z.string().nullable(),
-   // The way the customer chose to pay at the basket checkout ("" when
-   // they did not choose there — e.g. a staff-keyed WhatsApp order).
-   paymentChoice: z.string(),
-@@ -2232,6 +2346,7 @@
- async function toStaffOrder(
-   ctx: Ctx,
-   row: OrderRow,
-+  queueNumber = 0,
- ): Promise<z.infer<typeof staffOrderSchema>> {
-   const db = ctx.db<typeof schema>();
-   const customer =
-@@ -2269,6 +2384,12 @@
-     .select({ packed: schema.packingItems.packed })
-     .from(schema.packingItems)
-     .where(eq(schema.packingItems.orderId, row.id));
-+  const [latestReceipt] = await db
-+    .select({ number: schema.receipts.number })
-+    .from(schema.receipts)
-+    .where(eq(schema.receipts.orderId, row.id))
-+    .orderBy(desc(schema.receipts.id))
-+    .limit(1);
-   return {
-     id: row.id,
-     reference: row.reference,
-@@ -2288,6 +2409,10 @@
-     paymentStatus: row.paymentStatus,
-     isTestOrder: row.isTestOrder,
-     customerIsRegular: isGuest ? false : (customer?.isRegular ?? false),
-+    queueNumber,
-+    fulfilment: row.fulfilment,
-+    orderAddress: isGuest ? row.guestAddress : row.deliveryAddress,
-+    receiptNumber: latestReceipt?.number || null,
-     paymentChoice: row.paymentChoice,
-     deliveryTown: row.deliveryTown,
-     deliveryNote: row.deliveryNote,
-@@ -2986,7 +3111,10 @@
-   // charge stays; an order that was free only because it was over £100
-   // goes back to "to be confirmed" if it drops to £100 or under.
-   let deliveryPence: number | null;
--  if (goodsPence > FREE_DELIVERY_OVER_PENCE) {
-+  if (order.fulfilment === "collection") {
-+    // Simple Flow: a collection order never gains a delivery charge.
-+    deliveryPence = 0;
-+  } else if (goodsPence > FREE_DELIVERY_OVER_PENCE) {
-     deliveryPence = 0;
-   } else if (order.deliveryPence === 0 && order.totalPence - (order.deliveryPence ?? 0) > FREE_DELIVERY_OVER_PENCE) {
-     deliveryPence = null;
-@@ -8840,9 +8968,17 @@
-             return row.status === "cancelled";
-         }
-       };
-+      // Simple Flow: the staff queue number — every order's place in
-+      // arrival order (1, 2, 3 …) across all orders, so the number a
-+      // collecting customer quotes is the number Madam sees, whichever
-+      // filter she is looking at.
-+      const arrivalRows = [...rows].sort(
-+        (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id - b.id,
-+      );
-+      const queueById = new Map(arrivalRows.map((row, index) => [row.id, index + 1]));
-       const orders: z.infer<typeof staffOrderSchema>[] = [];
-       for (const row of rows.filter(matches)) {
--        orders.push(await toStaffOrder(ctx, row));
-+        orders.push(await toStaffOrder(ctx, row, queueById.get(row.id) ?? 0));
-       }
-       await audit(
-         ctx,
-@@ -9262,11 +9398,19 @@
- 
-   createGuestOrder: defineAction({
-     description:
--      "Guest ordering (no account): places an order from the basket checkout with only the guest's name, mobile/WhatsApp number and delivery town — no account is created and no password is asked. The server prices every line from the products' current prices, checks stock, adds cutting at £2 per box, and applies the delivery rules (free over £100; at £100 or under the charge stays 'to be confirmed' for staff). The way the guest chose to pay at the checkout (card, Apple Pay, Google Pay, Klarna, Clearpay, PayPal or pay on delivery) is saved on the order, shown to staff on the order card, and carried through so the payment step opens with it already selected. Two ways to pay (2026-12-30): if the guest also chose Pay now (paymentTiming 'pay_now') with a card/online way, the automatic invoice is auto-approved at order placement (recorded as auto-approved at checkout, audit-logged) and the guest can pay immediately from the payment link returned in the response; otherwise the invoice stays a draft until staff approve it (Way 2), or the guest pays on delivery. The order is stored as a guest order (no account) so it appears in the staff dashboard as unpaid, separate from every customer's private account, and an order alert with its details is automatically created for the business WhatsApp number +44 7506 422783 through the Stage 4 system (simulated on staging). The deliveryNote carries anything the guest wrote in the basket's write-in box ('Anything else you need? Write it here'); it is stored on the order, shown to staff on the order card and included in the business WhatsApp alert. Audit-logged.",
-+      "Guest ordering (no account): places an order from the basket checkout with the guest's name, full address, mobile/WhatsApp number and — for delivery — their delivery town, all in the one checkout — no account is created and no password is asked. Simple Flow (2026-12-30): the customer chooses Delivery or Collection in the checkout; the server prices every line from the products' current prices, checks stock, adds cutting at £2 per box, and settles the delivery charge BEFORE the order is placed (the town's charge from the Shop settings, default £10; free over £100; always £0 for Collection), so the total the guest sees and pays includes delivery. The way the guest chose to pay at the checkout (card, Apple Pay, Google Pay, Klarna, Clearpay, PayPal or pay on delivery) is saved on the order, shown to staff on the order card, and carried through so the payment step opens with it already selected. Two ways to pay (2026-12-30): if the guest also chose Pay now (paymentTiming 'pay_now') with a card/online way, the automatic invoice is auto-approved at order placement (recorded as auto-approved at checkout, audit-logged) and the guest can pay immediately from the payment link returned in the response; otherwise the invoice stays a draft until staff approve it (Way 2), or the guest pays on delivery. The order is stored as a guest order (no account) so it appears in the staff dashboard as unpaid, separate from every customer's private account, and an order alert with its details is automatically created for the business WhatsApp number +44 7506 422783 through the Stage 4 system (simulated on staging). The deliveryNote carries anything the guest wrote in the basket's write-in box ('Anything else you need? Write it here'); it is stored on the order, shown to staff on the order card and included in the business WhatsApp alert. Audit-logged.",
-     request: z.object({
-       guestName: z.string().trim().min(2).max(120),
-       guestPhone: z.string().trim().min(7).max(30),
--      deliveryTown: z.string().trim().min(1).max(60),
-+      // Simple Flow (2026-12-30): the guest's full address, asked at the
-+      // same checkout as name and phone. Required for a delivery order;
-+      // a collection order may leave it out.
-+      guestAddress: z.string().trim().max(400).default(""),
-+      // Simple Flow: "delivery" (default) or "collection". The town is
-+      // chosen INSIDE the checkout now and is only needed for delivery;
-+      // older clients that always send a town are unaffected.
-+      fulfilment: z.enum(["delivery", "collection"]).default("delivery"),
-+      deliveryTown: z.string().trim().max(60).default(""),
-       items: z
-         .array(
-           z.object({
-@@ -9289,13 +9433,17 @@
-       deliveryPence: z.number().nullable(),
-       payNow: z.boolean(),
-       invoiceNumber: z.string().nullable(),
-+      invoiceId: z.number().nullable(),
-       paymentLink: z.string().nullable(),
-     }),
-     async handler(ctx, args) {
-       const db = ctx.db<typeof schema>();
--      if (!TOWNS.includes(args.deliveryTown)) {
-+      if (args.fulfilment === "delivery" && !TOWNS.includes(args.deliveryTown)) {
-         throw new Error("Choose one of the delivery towns.");
-       }
-+      if (args.fulfilment === "delivery" && args.guestAddress.trim().length < 5) {
-+        throw new Error("Enter your full address so we know where to deliver.");
-+      }
-       if (args.paymentTiming === "pay_later" && args.paymentChoice && args.paymentChoice !== "pay_on_delivery") {
-         throw new Error(
-           "Order now, pay later is for Decena Regular customers with an account — please choose Pay now, or pay on delivery.",
-@@ -9348,8 +9496,19 @@
-       }
-       const cuttingPence = args.cuttingBoxes * CUTTING_PENCE;
-       const goodsPence = itemsPence + cuttingPence;
--      const deliveryPence = goodsPence > FREE_DELIVERY_OVER_PENCE ? 0 : null;
--      const totalPence = goodsPence + (deliveryPence ?? 0);
-+      // Simple Flow: the delivery charge is settled HERE, before the
-+      // order is placed — the town's charge from the Shop settings
-+      // (default £10), free over £100, always £0 for collection — so the
-+      // total the guest sees and pays includes delivery. Never "to be
-+      // confirmed" any more.
-+      const shopSettingsRow = await ensureShopSettings(ctx);
-+      const deliveryPence = simpleDeliveryPence({
-+        fulfilment: args.fulfilment,
-+        deliveryTown: args.deliveryTown,
-+        goodsPence,
-+        charges: deliveryChargesMap(shopSettingsRow),
-+      });
-+      const totalPence = goodsPence + deliveryPence;
-       const reference = await nextOrderReference(ctx);
-       const [order] = await db
-         .insert(schema.orders)
-@@ -9357,6 +9516,8 @@
-           userId: null,
-           guestName: args.guestName,
-           guestPhone: args.guestPhone,
-+          guestAddress: args.guestAddress,
-+          fulfilment: args.fulfilment,
-           reference,
-           status: "new",
-           source: "online",
-@@ -9496,6 +9657,7 @@
-           guestInvoice !== null &&
-           isPayNowOrder({ paymentTiming: args.paymentTiming, paymentChoice: args.paymentChoice }),
-         invoiceNumber: guestInvoice?.number ?? null,
-+        invoiceId: guestInvoice?.id ?? null,
-         paymentLink: guestInvoice?.paymentLink ?? null,
-       };
-     },
-@@ -9503,10 +9665,15 @@
- 
-   placeOrder: defineAction({
-     description:
--      "Basket checkout (signed-in customer): places an order from the customer's own saved basket at the checkout step. The server reads the basket itself (never trusting the browser), prices every line from the products' current prices, checks stock, adds cutting at £2 per box, and applies the delivery rules (free over £100; at £100 or under the charge stays 'to be confirmed' for staff). The way the customer chose to pay at the checkout (card, Apple Pay, Google Pay, Klarna, Clearpay, PayPal or pay on delivery) is saved on the order, shown to staff on the order card, and carried through so the payment step opens with it already selected. Two ways to pay (2026-12-30): if the customer also chose Pay now (paymentTiming 'pay_now') with a card/online way, the automatic invoice is auto-approved at order placement (recorded as auto-approved at checkout, audit-logged) and the customer can pay immediately; otherwise the invoice stays a draft until staff approve it (Way 2), or the customer pays on delivery. The order starts 'new' and 'unpaid', its first invoice version is created automatically (Stage 6), an order alert is created for the business WhatsApp number +44 7506 422783 through the Stage 4 system (simulated on staging), and the customer's basket is emptied. The deliveryNote carries anything the customer wrote in the basket's write-in box ('Anything else you need? Write it here' — an item they could not find, a swap, or their order in their own words); it is stored on the order, shown to staff on the order card and included in the business WhatsApp alert. Audit-logged.",
-+      "Basket checkout (signed-in customer): places an order from the customer's own saved basket at the checkout step. The server reads the basket itself (never trusting the browser), prices every line from the products' current prices, checks stock, adds cutting at £2 per box, and — Simple Flow (2026-12-30) — settles the delivery charge BEFORE the order is placed, exactly as for guests: the customer chooses Delivery or Collection and gives the address for this order in the one checkout; the town's charge comes from the Shop settings (default £10), free over £100, always £0 for Collection, included in the total before they pay. The way the customer chose to pay at the checkout (card, Apple Pay, Google Pay, Klarna, Clearpay, PayPal or pay on delivery) is saved on the order, shown to staff on the order card, and carried through so the payment step opens with it already selected. Two ways to pay (2026-12-30): if the customer also chose Pay now (paymentTiming 'pay_now') with a card/online way, the automatic invoice is auto-approved at order placement (recorded as auto-approved at checkout, audit-logged) and the customer can pay immediately; otherwise the invoice stays a draft until staff approve it (Way 2), or the customer pays on delivery. The order starts 'new' and 'unpaid', its first invoice version is created automatically (Stage 6), an order alert is created for the business WhatsApp number +44 7506 422783 through the Stage 4 system (simulated on staging), and the customer's basket is emptied. The deliveryNote carries anything the customer wrote in the basket's write-in box ('Anything else you need? Write it here' — an item they could not find, a swap, or their order in their own words); it is stored on the order, shown to staff on the order card and included in the business WhatsApp alert. Audit-logged.",
-     request: z.object({
-       token: z.string().min(1),
--      deliveryTown: z.string().trim().min(1).max(60),
-+      // Simple Flow (2026-12-30): the town is chosen inside the checkout
-+      // and is only needed for delivery; deliveryAddress is the address
-+      // for THIS order (empty falls back to the account address).
-+      fulfilment: z.enum(["delivery", "collection"]).default("delivery"),
-+      deliveryTown: z.string().trim().max(60).default(""),
-+      deliveryAddress: z.string().trim().max(400).default(""),
-       cuttingBoxes: z.number().int().min(0).max(200).default(0),
-       deliveryNote: z.string().trim().max(500).default(""),
-       paymentChoice: checkoutPaymentChoiceEnum,
-@@ -9520,6 +9687,7 @@
-       deliveryPence: z.number().nullable(),
-       payNow: z.boolean(),
-       invoiceNumber: z.string().nullable(),
-+      invoiceId: z.number().nullable(),
-       paymentLink: z.string().nullable(),
-     }),
-     async handler(ctx, args) {
-@@ -9534,7 +9702,7 @@
-           "Order now, pay later is for Decena Regular customers — please choose Pay now, or pay on delivery.",
-         );
-       }
--      if (!TOWNS.includes(args.deliveryTown)) {
-+      if (args.fulfilment === "delivery" && !TOWNS.includes(args.deliveryTown)) {
-         throw new Error("Choose one of the delivery towns.");
-       }
-       const basketRows = await db
-@@ -9579,13 +9747,25 @@
-       }
-       const cuttingPence = args.cuttingBoxes * CUTTING_PENCE;
-       const goodsPence = itemsPence + cuttingPence;
--      const deliveryPence = goodsPence > FREE_DELIVERY_OVER_PENCE ? 0 : null;
--      const totalPence = goodsPence + (deliveryPence ?? 0);
-+      // Simple Flow: delivery charge settled at placement, exactly as
-+      // for guests — town charge from the Shop settings (default £10),
-+      // free over £100, £0 for collection; included in the total before
-+      // the customer pays.
-+      const shopSettingsRow = await ensureShopSettings(ctx);
-+      const deliveryPence = simpleDeliveryPence({
-+        fulfilment: args.fulfilment,
-+        deliveryTown: args.deliveryTown,
-+        goodsPence,
-+        charges: deliveryChargesMap(shopSettingsRow),
-+      });
-+      const totalPence = goodsPence + deliveryPence;
-       const reference = await nextOrderReference(ctx);
-       const [order] = await db
-         .insert(schema.orders)
-         .values({
-           userId: user.id,
-+          deliveryAddress: args.deliveryAddress,
-+          fulfilment: args.fulfilment,
-           reference,
-           status: "new",
-           source: "online",
-@@ -9728,6 +9908,7 @@
-           placedInvoice !== null &&
-           isPayNowOrder({ paymentTiming: args.paymentTiming, paymentChoice: args.paymentChoice }),
-         invoiceNumber: placedInvoice?.number ?? null,
-+        invoiceId: placedInvoice?.id ?? null,
-         paymentLink: placedInvoice?.paymentLink ?? null,
-       };
-     },
-@@ -9825,6 +10006,9 @@
-           paymentStatus: z.string(),
-           totalPence: z.number(),
-           deliveryTown: z.string(),
-+          // Simple Flow: the order's latest receipt number ("" until a
-+          // receipt exists) — staff can search by it too.
-+          receiptNumber: z.string(),
-         }),
-       ),
-       products: z.array(
-@@ -9843,6 +10027,18 @@
-       const staff = await requireStaff(ctx, args.token);
-       const needle = args.query.trim().toLowerCase();
-       const digits = needle.replace(/\D/g, "");
-+      // Simple Flow: orders are also findable by RECEIPT number — load
-+      // the receipt numbers once and match orders against them.
-+      const receiptRows = await db
-+        .select({ orderId: schema.receipts.orderId, number: schema.receipts.number })
-+        .from(schema.receipts)
-+        .orderBy(desc(schema.receipts.id));
-+      const receiptByOrder = new Map<number, string>();
-+      for (const receipt of receiptRows) {
-+        if (!receiptByOrder.has(receipt.orderId)) {
-+          receiptByOrder.set(receipt.orderId, receipt.number);
-+        }
-+      }
- 
-       // Customers — by name, email or phone (digits compared without spaces).
-       const userRows = await db
-@@ -9875,6 +10071,8 @@
-       const orders = orderRows
-         .filter((o) => {
-           if (o.reference.toLowerCase().includes(needle)) return true;
-+          const receiptNumber = receiptByOrder.get(o.id);
-+          if (receiptNumber && receiptNumber.toLowerCase().includes(needle)) return true;
-           if (o.userId === null) {
-             if (o.guestName.toLowerCase().includes(needle)) return true;
-             if (o.guestPhone.toLowerCase().includes(needle)) return true;
-@@ -9901,6 +10099,7 @@
-               paymentStatus: o.paymentStatus,
-               totalPence: o.totalPence,
-               deliveryTown: o.deliveryTown,
-+              receiptNumber: receiptByOrder.get(o.id) ?? "",
-             };
-           }
-           const cust = userById.get(o.userId);
-@@ -9913,6 +10112,7 @@
-             paymentStatus: o.paymentStatus,
-             totalPence: o.totalPence,
-             deliveryTown: o.deliveryTown,
-+            receiptNumber: receiptByOrder.get(o.id) ?? "",
-           };
-         });
- 
-@@ -10842,6 +11042,204 @@
-       };
-     },
-   }),
-+
-+  getShopSettings: defineAction({
-+    description:
-+      "Simple Flow (2026-12-30), public: the shop's simple-checkout settings a customer needs before paying — the delivery charge for each town (default £10, set by Madam in the Shop settings), the free-delivery threshold, Madam's delivery day/time wording, and the collection address shown on Collection receipts. No private data: exactly what the checkout and receipt pages display.",
-+    request: z.object({}),
-+    response: z.object({ settings: shopSettingsSchema }),
-+    async handler(ctx) {
-+      const row = await ensureShopSettings(ctx);
-+      return { settings: toShopSettings(row) };
-+    },
-+  }),
-+
-+  staffGetShopSettings: defineAction({
-+    description:
-+      "Staff only (Simple Flow, 2026-12-30): returns the Shop settings — the per-town delivery charges (default £10 each), the collection address printed on Collection receipts, and Madam's delivery day/time wording for receipts.",
-+    request: z.object({ token: z.string().min(1) }),
-+    response: z.object({ settings: shopSettingsSchema }),
-+    async handler(ctx, args) {
-+      await requireStaff(ctx, args.token);
-+      const row = await ensureShopSettings(ctx);
-+      return { settings: toShopSettings(row) };
-+    },
-+  }),
-+
-+  staffUpdateShopSettings: defineAction({
-+    description:
-+      "Staff only (Simple Flow, 2026-12-30): saves the Shop settings — a delivery charge in pence for every delivery town (0 is allowed; free delivery over £100 still applies on top), the collection address printed on Collection receipts (Madam's real collection address — until she sets it, receipts carry the clearly-marked not-set placeholder), and the delivery day/time wording shown on receipts. Audit-logged.",
-+    request: z.object({
-+      token: z.string().min(1),
-+      collectionAddress: z.string().trim().max(400),
-+      deliveryInfo: z.string().trim().max(400),
-+      deliveryCharges: z
-+        .array(
-+          z.object({
-+            town: z.string().min(1).max(60),
-+            chargePence: z.number().int().min(0).max(100000),
-+          }),
-+        )
-+        .min(1)
-+        .max(20),
-+    }),
-+    response: z.object({ settings: shopSettingsSchema }),
-+    async handler(ctx, args) {
-+      const db = ctx.db<typeof schema>();
-+      const staff = await requireStaff(ctx, args.token);
-+      const map: Record<string, number> = {};
-+      for (const entry of args.deliveryCharges) {
-+        if (!TOWNS.includes(entry.town)) {
-+          throw new Error(`"${entry.town}" is not one of the delivery towns.`);
-+        }
-+        map[entry.town] = entry.chargePence;
-+      }
-+      const current = await ensureShopSettings(ctx);
-+      const [updated] = await db
-+        .update(schema.shopSettings)
-+        .set({
-+          collectionAddress: args.collectionAddress,
-+          deliveryInfo: args.deliveryInfo,
-+          deliveryCharges: JSON.stringify(map),
-+          updatedAt: new Date(),
-+        })
-+        .where(eq(schema.shopSettings.id, current.id))
-+        .returning();
-+      if (!updated) throw new Error("The Shop settings could not be saved. Please try again.");
-+      await audit(
-+        ctx,
-+        staff.id,
-+        staff.email,
-+        "shop_settings_updated",
-+        `Shop settings (Simple Flow) saved. Collection address: ${args.collectionAddress === "" ? "not set" : args.collectionAddress}. Delivery info: ${args.deliveryInfo === "" ? "not set" : args.deliveryInfo}. Delivery charges: ${TOWNS.map((town) => `${town} ${gbpText(map[town] ?? DEFAULT_DELIVERY_CHARGE_PENCE)}`).join(", ")} (free over £100).`,
-+      );
-+      ctx.invalidateQueries();
-+      return { settings: toShopSettings(updated) };
-+    },
-+  }),
-+
-+  findMyReceipt: defineAction({
-+    description:
-+      "Simple Flow (2026-12-30), public with proof: a customer finds their receipt with their ORDER NUMBER plus the PHONE NUMBER they ordered with — both must match the order, so the receipt can never be pulled up by order number alone. Returns the receipt view: the itemised lines, the totals (delivery included), whether it is Paid or still to pay, the receipt number once a payment has been made, Madam's delivery day/time wording (or her set delivery slot) for a delivery order, and the collection address for a collection order. For an unpaid guest order it also returns the invoice payment link and id so the customer can pay from here — the link is only released against the matching phone number. Nothing is written; no email or text is sent (the shop's email is not connected — the receipt is shown here, on screen).",
-+    request: z.object({
-+      reference: z.string().trim().min(3).max(40),
-+      phone: z.string().trim().min(7).max(30),
-+    }),
-+    response: z.object({
-+      found: z.boolean(),
-+      receipt: z
-+        .object({
-+          reference: z.string(),
-+          receiptNumber: z.string().nullable(),
-+          invoiceNumber: z.string().nullable(),
-+          invoiceId: z.number().nullable(),
-+          paymentLink: z.string().nullable(),
-+          isGuest: z.boolean(),
-+          customerName: z.string(),
-+          fulfilment: z.string(),
-+          deliveryTown: z.string(),
-+          deliverySlot: z.string(),
-+          deliveryInfo: z.string(),
-+          collectionAddress: z.string(),
-+          status: z.string(),
-+          paymentStatus: z.string(),
-+          items: z.array(orderItemSchema),
-+          itemsPence: z.number(),
-+          cuttingBoxes: z.number(),
-+          cuttingPence: z.number(),
-+          deliveryPence: z.number().nullable(),
-+          totalPence: z.number(),
-+          createdAt: z.string(),
-+        })
-+        .nullable(),
-+    }),
-+    async handler(ctx, args) {
-+      const db = ctx.db<typeof schema>();
-+      const [order] = await db
-+        .select()
-+        .from(schema.orders)
-+        .where(eq(schema.orders.reference, args.reference.trim().toUpperCase()))
-+        .limit(1);
-+      if (!order) return { found: false, receipt: null };
-+      let orderPhone = order.guestPhone;
-+      let customerName = order.guestName || "Guest customer";
-+      if (order.userId !== null) {
-+        const [customer] = await db
-+          .select()
-+          .from(schema.users)
-+          .where(eq(schema.users.id, order.userId))
-+          .limit(1);
-+        orderPhone = customer?.phone ?? "";
-+        customerName = customer?.fullName ?? "Customer";
-+      }
-+      if (
-+        normalisePhoneDigits(orderPhone) === "" ||
-+        normalisePhoneDigits(orderPhone) !== normalisePhoneDigits(args.phone)
-+      ) {
-+        return { found: false, receipt: null };
-+      }
-+      const itemRows = await db
-+        .select()
-+        .from(schema.orderItems)
-+        .where(eq(schema.orderItems.orderId, order.id))
-+        .orderBy(asc(schema.orderItems.id));
-+      const [latestReceipt] = await db
-+        .select()
-+        .from(schema.receipts)
-+        .where(eq(schema.receipts.orderId, order.id))
-+        .orderBy(desc(schema.receipts.id))
-+        .limit(1);
-+      const invoiceRows = await db
-+        .select()
-+        .from(schema.invoices)
-+        .where(eq(schema.invoices.orderId, order.id))
-+        .orderBy(desc(schema.invoices.version));
-+      const currentInvoice =
-+        invoiceRows.find((row) => row.status === "approved" || row.status === "sent") ??
-+        invoiceRows[0] ??
-+        null;
-+      const settings = await ensureShopSettings(ctx);
-+      return {
-+        found: true,
-+        receipt: {
-+          reference: order.reference,
-+          receiptNumber: latestReceipt?.number || null,
-+          invoiceNumber: currentInvoice?.number ?? null,
-+          invoiceId: currentInvoice?.id ?? null,
-+          // The payment link is the guest's own credential and is only
-+          // released here against their matching phone number, and only
-+          // while the order is unpaid.
-+          paymentLink:
-+            order.userId === null && order.paymentStatus !== "paid"
-+              ? (currentInvoice?.paymentLink ?? null)
-+              : null,
-+          isGuest: order.userId === null,
-+          customerName,
-+          fulfilment: order.fulfilment,
-+          deliveryTown: order.deliveryTown,
-+          deliverySlot: order.deliverySlot,
-+          deliveryInfo: settings.deliveryInfo,
-+          collectionAddress: settings.collectionAddress,
-+          status: order.status,
-+          paymentStatus: order.paymentStatus,
-+          items: itemRows.map((item) => ({
-+            id: item.id,
-+            productId: item.productId,
-+            name: item.name,
-+            quantity: item.quantity,
-+            unitPricePence: item.unitPricePence,
-+            lineTotalPence: item.lineTotalPence,
-+          })),
-+          itemsPence: order.itemsPence,
-+          cuttingBoxes: order.cuttingBoxes,
-+          cuttingPence: order.cuttingPence,
-+          deliveryPence: order.deliveryPence,
-+          totalPence: order.totalPence,
-+          createdAt: order.createdAt.toISOString(),
-+        },
-+      };
-+    },
-+  }),
- 
-   staffRecordDeliveryPayment: defineAction({
-     description:
-diff -ruN a/server/src/schema.ts b/server/src/schema.ts
---- a/server/src/schema.ts	2026-12-30 18:38:38.071757050 +0000
-+++ b/server/src/schema.ts	2026-12-30 18:38:38.075401496 +0000
-@@ -259,6 +259,18 @@
-   userId: integer("user_id"),
-   guestName: text("guest_name").notNull().default(""),
-   guestPhone: text("guest_phone").notNull().default(""),
-+  // Simple Flow (2026-12-30): the address the customer gave at checkout.
-+  // guestAddress is a guest's full address; deliveryAddress is a signed-in
-+  // customer's address for THIS order (their account address is the
-+  // fallback when it is empty). fulfilment is "delivery" or "collection":
-+  // a collection order has no delivery charge, is flagged Collection for
-+  // staff, and its receipt shows the shop's collection address instead of
-+  // a delivery time. Older orders default to "delivery".
-+  guestAddress: text("guest_address").notNull().default(""),
-+  deliveryAddress: text("delivery_address").notNull().default(""),
-+  fulfilment: text("fulfilment", { enum: ["delivery", "collection"] })
-+    .notNull()
-+    .default("delivery"),
-   reference: text("reference").notNull(),
-   status: text("status", {
-     enum: ["new", "confirmed", "packing", "out_for_delivery", "delivered", "cancelled"],
-@@ -802,6 +814,32 @@
-   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-     .notNull()
-     .$defaultFn(() => new Date()),
-+});
-+
-+// Simple Flow shop settings (2026-12-30): a single row holding the three
-+// things Madam sets for the simple checkout —
-+//   collectionAddress: the address printed on a Collection order's
-+//     receipt, where the customer comes to collect. The default is a
-+//     clearly-marked placeholder for Madam to replace; it is NOT a real
-+//     address and must never be presented as one.
-+//   deliveryInfo: Madam's delivery day/time wording for receipts (for
-+//     example "Deliveries go out Friday and Saturday of the delivery
-+//     weekend"). Empty until Madam sets it.
-+//   deliveryCharges: JSON map of delivery town -> charge in pence.
-+//     Towns with no entry use the default £10 (1000). Free delivery on
-+//     orders over £100 is a separate standing rule, not stored here.
-+export const shopSettings = sqliteTable("shop_settings", {
-+  id: integer("id").primaryKey({ autoIncrement: true }),
-+  collectionAddress: text("collection_address")
-+    .notNull()
-+    .default(
-+      "COLLECTION ADDRESS NOT SET YET — Madam: set the collection address in Staff → Shop settings (Simple Flow).",
-+    ),
-+  deliveryInfo: text("delivery_info").notNull().default(""),
-+  deliveryCharges: text("delivery_charges").notNull().default("{}"),
-+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-+    .notNull()
-+    .$defaultFn(() => new Date()),
- });
- 
- export const emailAddresses = sqliteTable("email_addresses", {
 diff -ruN a/client/src/App.tsx b/client/src/App.tsx
---- a/client/src/App.tsx	2026-12-30 18:38:38.077610838 +0000
-+++ b/client/src/App.tsx	2026-12-30 18:39:53.822010632 +0000
-@@ -60,6 +60,54 @@
+--- a/client/src/App.tsx	2026-12-30 18:50:47.066398617 +0000
++++ b/client/src/App.tsx	2026-12-30 18:50:47.099398617 +0000
+@@ -60,6 +60,59 @@
    }
  }
  
@@ -749,6 +90,11 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
 +  cuttingBoxes: number;
 +  cuttingPence: number;
 +  items: { name: string; quantity: number; lineTotalPence: number }[];
++  // Auto-account (2026-12-30): set on guest confirmations when the
++  // shop created the guest's account at checkout. Optional so
++  // confirmations saved by older builds still load.
++  accountCreated?: boolean;
++  accountEmail?: string | null;
 +};
 +
 +function loadPlacedConfirmation(kind: "guest" | "account"): PlacedConfirmationData | null {
@@ -778,7 +124,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
  // Traffic counting (Admin only) & product likes: an anonymous random
  // marker made in this browser and kept only in this browser. It is never
  // linked to an account, a name or any personal detail — the server stores
-@@ -1053,15 +1101,16 @@
+@@ -1053,15 +1106,16 @@
                please order by <strong>6pm on the Thursday</strong> before that weekend.
              </p>
              <p className="mt-2 text-[15px] text-[var(--dim)]">
@@ -800,7 +146,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              </p>
              <p className="mt-2 text-[15px]">
                <strong>Free</strong> \u2014 no collection charge.
-@@ -1070,9 +1119,9 @@
+@@ -1070,9 +1124,9 @@
            <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
              <h3 className="font-designer text-xl font-bold">Payment</h3>
              <p className="mt-2 text-[15px]">
@@ -813,7 +159,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              </p>
            </div>
          </div>
-@@ -1239,6 +1288,62 @@
+@@ -1239,6 +1293,62 @@
    return (
      <div>
        <FieldError message={basketError} />
@@ -876,7 +222,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        <section
          aria-label="About Decena deliveries"
          className="mb-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5"
-@@ -1443,7 +1548,7 @@
+@@ -1443,7 +1553,7 @@
  
        <section
          aria-label="Your basket"
@@ -885,7 +231,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        >
          <p className="font-display text-lg font-bold">
            {basketCount > 0
-@@ -1563,15 +1668,26 @@
+@@ -1563,15 +1673,26 @@
            <StockNote product={product} />
          </p>
          <AllergenList product={product} />
@@ -921,7 +267,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        </div>
      </article>
    );
-@@ -1655,15 +1771,26 @@
+@@ -1655,15 +1776,26 @@
          <StockNote product={product} />
        </p>
        <AllergenList product={product} />
@@ -957,7 +303,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
      </article>
    );
  }
-@@ -1847,6 +1974,318 @@
+@@ -1847,6 +1979,318 @@
    );
  }
  
@@ -1276,10 +622,14 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
  function BasketView({
    token,
    user,
-@@ -1876,6 +2315,16 @@
+@@ -1876,6 +2320,20 @@
    const [error, setError] = useState("");
    const [guestName, setGuestName] = useState("");
    const [guestPhone, setGuestPhone] = useState("");
++  // Auto-account (2026-12-30): the guest's OPTIONAL email. Given, and
++  // not already on an account, the shop creates their account at
++  // checkout (active straight away) and keeps the order under it.
++  const [guestEmail, setGuestEmail] = useState("");
 +  // Simple Flow (2026-12-30): Delivery or Collection, chosen in the
 +  // checkout; the guest's full address; and a signed-in customer's
 +  // address for this order (their account address is the fallback).
@@ -1293,7 +643,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
    const [checkoutOpen, setCheckoutOpen] = useState(false);
    const [payChoice, setPayChoice] = useState<CheckoutChoiceKey | null>(null);
    // Two ways to pay (2026-12-30): WHEN to pay, on top of HOW to pay.
-@@ -1886,26 +2335,18 @@
+@@ -1886,26 +2344,18 @@
    const [orderNote, setOrderNote] = useState("");
    const [checkoutError, setCheckoutError] = useState("");
    const [quickSendError, setQuickSendError] = useState("");
@@ -1332,16 +682,17 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
  
    // When an order is placed (from the checkout or from the Send button
    // under the write-in box), bring the confirmation at the top of the
-@@ -1942,6 +2383,8 @@
+@@ -1942,6 +2392,9 @@
      mutationFn: async (args: {
        guestName: string;
        guestPhone: string;
 +      guestAddress: string;
++      guestEmail: string;
 +      fulfilment: "delivery" | "collection";
        deliveryTown: string;
        items: { productId: number; quantity: number }[];
        cuttingBoxes: number;
-@@ -1951,7 +2394,7 @@
+@@ -1951,7 +2404,7 @@
      }) => await api.createGuestOrder(args),
      onSuccess: (result, args) => {
        setCheckoutError("");
@@ -1350,7 +701,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
          reference: result.reference,
          totalPence: result.totalPence,
          deliveryPence: result.deliveryPence,
-@@ -1959,8 +2402,20 @@
+@@ -1959,8 +2412,22 @@
          note: args.deliveryNote,
          payNow: result.payNow,
          invoiceNumber: result.invoiceNumber,
@@ -1361,6 +712,8 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
 +        deliveryTown: args.deliveryTown,
 +        cuttingBoxes,
 +        cuttingPence: cuttingTotal,
++        accountCreated: result.accountCreated,
++        accountEmail: result.accountEmail,
 +        items: lines.map((line) => ({
 +          name: line.product.name,
 +          quantity: line.quantity,
@@ -1372,7 +725,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        setCheckoutOpen(false);
        onGuestBasket({});
      },
-@@ -1970,7 +2425,9 @@
+@@ -1970,7 +2437,9 @@
  
    const placeOrder = useMutation({
      mutationFn: async (args: {
@@ -1382,7 +735,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        cuttingBoxes: number;
        deliveryNote: string;
        paymentChoice: CheckoutChoiceKey;
-@@ -1978,7 +2435,9 @@
+@@ -1978,7 +2447,9 @@
      }) =>
        await api.placeOrder({
          token,
@@ -1392,7 +745,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
          cuttingBoxes: args.cuttingBoxes,
          deliveryNote: args.deliveryNote,
          paymentChoice: args.paymentChoice,
-@@ -1986,7 +2445,7 @@
+@@ -1986,7 +2457,7 @@
        }),
      onSuccess: (result, args) => {
        setCheckoutError("");
@@ -1401,7 +754,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
          reference: result.reference,
          totalPence: result.totalPence,
          deliveryPence: result.deliveryPence,
-@@ -1994,8 +2453,20 @@
+@@ -1994,8 +2465,20 @@
          note: args.deliveryNote,
          payNow: result.payNow,
          invoiceNumber: result.invoiceNumber,
@@ -1423,9 +776,13 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        setCheckoutOpen(false);
        queryClient.invalidateQueries({ queryKey: ["basket", token] });
        queryClient.invalidateQueries({ queryKey: ["my-documents"] });
-@@ -2008,8 +2479,11 @@
+@@ -2006,10 +2489,14 @@
+ 
+   // The checkout's Place order button: the delivery town and the chosen
    // way to pay are needed for everyone; guests also give their name and
-   // mobile number (no account is created).
+-  // mobile number (no account is created).
++  // mobile number, and may add an email to have an account created for
++  // them at checkout (auto-account, 2026-12-30).
    const submitCheckout = () => {
 -    if (!town) {
 -      setCheckoutError("Please choose your delivery town above first.");
@@ -1437,7 +794,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        return;
      }
      if (!payChoice) {
-@@ -2021,9 +2495,19 @@
+@@ -2021,9 +2508,19 @@
        return;
      }
      if (user) {
@@ -1458,7 +815,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
          cuttingBoxes,
          deliveryNote: orderNote.trim(),
          paymentChoice: payChoice,
-@@ -2039,11 +2523,17 @@
+@@ -2039,11 +2536,18 @@
        setCheckoutError("Please enter your mobile / WhatsApp number so we can reach you about this order.");
        return;
      }
@@ -1472,12 +829,13 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        guestPhone: guestPhone.trim(),
 -      deliveryTown: town,
 +      guestAddress: guestAddress.trim(),
++      guestEmail: guestEmail.trim(),
 +      fulfilment,
 +      deliveryTown: fulfilment === "delivery" ? town : "",
        items: lines.map((line) => ({ productId: line.product.id, quantity: line.quantity })),
        cuttingBoxes,
        deliveryNote: orderNote.trim(),
-@@ -2068,13 +2558,16 @@
+@@ -2068,13 +2572,16 @@
        setQuickSendError("Your basket is empty — add something from the shop first.");
        return;
      }
@@ -1499,7 +857,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        return;
      }
      const guestDetailsMissing =
-@@ -2134,6 +2627,19 @@
+@@ -2134,6 +2641,19 @@
    const cuttingTotal = cuttingBoxes * (data?.cuttingPence ?? 200);
    const subtotal = goodsTotal + cuttingTotal;
    const freeDelivery = data !== undefined && subtotal > data.freeDeliveryOverPence;
@@ -1519,7 +877,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
  
    const orderLines: string[] = ["Hello Decena Food Services, I would like to order:", ""];
    for (const line of lines) {
-@@ -2147,12 +2653,18 @@
+@@ -2147,12 +2667,18 @@
    if (orderNote.trim()) {
      orderLines.push(`Anything else I need: ${orderNote.trim()}`);
    }
@@ -1542,7 +900,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
    );
    const orderText = orderLines.join("\n");
    const whatsappUrl = `https://wa.me/${data?.whatsappNumber ?? "447506422783"}?text=${encodeURIComponent(orderText)}`;
-@@ -2194,23 +2706,44 @@
+@@ -2194,68 +2720,103 @@
        <FieldError message={error} />
  
        {guestPlaced && (
@@ -1559,7 +917,12 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
 -                ? " — plus the delivery charge, which staff will confirm with you (orders of £100 or under)."
 -                : ` including ${gbp(guestPlaced.deliveryPence)} delivery.`}
 +            <strong className="font-display text-3xl font-extrabold">{guestPlaced.reference}</strong>
-+          </p>
+           </p>
+-          <p className="mt-2 text-sm text-[var(--dim)]">
+-            No account was created for you. Decena staff can see your order in their dashboard
+-            as a guest order marked Unpaid, and will contact you on the mobile / WhatsApp number
+-            you gave to confirm delivery and payment. You can also tap “Send my order on
+-            WhatsApp” on your next basket if you want to message us straight away.
 +          <p className="mt-1 text-sm text-[var(--dim)]">
 +            Keep this page — your confirmation stays here until you close it, and you can
 +            always bring your receipt back with “Find my receipt” below, using your order
@@ -1588,16 +951,27 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
 +              }}
 +            />
 +          </div>
-           <p className="mt-2 text-sm text-[var(--dim)]">
-             No account was created for you. Decena staff can see your order in their dashboard
-             as a guest order marked Unpaid, and will contact you on the mobile / WhatsApp number
--            you gave to confirm delivery and payment. You can also tap “Send my order on
--            WhatsApp” on your next basket if you want to message us straight away.
-+            you gave.
-           </p>
++          {guestPlaced.accountCreated ? (
++            <p className="mt-2 text-sm text-[var(--dim)]">
++              <strong className="text-[var(--text)]">Your Decena account is ready.</strong>{" "}
++              We created it for you with{" "}
++              <strong className="text-[var(--text)]">{guestPlaced.accountEmail}</strong> —
++              approved and active straight away, and this order is saved in it. To sign in
++              later, go to Sign in, choose “Forgot password”, and set your own password with
++              the code — then your orders and receipts will be waiting in your account.
++              Decena staff can see your order in their dashboard marked Unpaid, and will
++              contact you on the mobile / WhatsApp number you gave.
++            </p>
++          ) : (
++            <p className="mt-2 text-sm text-[var(--dim)]">
++              No account was created for you. Decena staff can see your order in their dashboard
++              as a guest order marked Unpaid, and will contact you on the mobile / WhatsApp number
++              you gave.
++            </p>
++          )}
            {guestPlaced.note && (
              <p className="mt-2 text-sm text-[var(--dim)]">
-@@ -2218,44 +2751,45 @@
+               You wrote with your order: <strong className="text-[var(--text)]">“{guestPlaced.note}”</strong>{" "}
                — Decena staff can see it on your order.
              </p>
            )}
@@ -1670,7 +1044,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              </p>
            )}
            <div className="mt-4">
-@@ -2267,47 +2801,98 @@
+@@ -2267,47 +2828,98 @@
                />
              </div>
            </div>
@@ -1790,7 +1164,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              </p>
            )}
            <div className="mt-4">
-@@ -2319,9 +2904,21 @@
+@@ -2319,9 +2931,21 @@
                />
              </div>
            </div>
@@ -1815,7 +1189,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
          </div>
        )}
  
-@@ -2469,34 +3066,6 @@
+@@ -2469,34 +3093,6 @@
              </div>
            </section>
  
@@ -1850,7 +1224,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
            <WaysToPayStrip />
  
            <section aria-labelledby="basket-total-heading" className="mt-6 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
-@@ -2509,10 +3078,29 @@
+@@ -2509,10 +3105,29 @@
                  {gbp(subtotal)}
                </span>
              </div>
@@ -1883,7 +1257,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              </p>
              <p className="mt-2 text-sm text-[var(--dim)]">
                <strong className="text-[var(--text)]">How paying works — two ways:</strong>{" "}
-@@ -2565,6 +3153,78 @@
+@@ -2565,6 +3180,78 @@
                  Checkout
                </h2>
  
@@ -1962,7 +1336,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
                <h3 className="mt-4 font-display text-lg font-bold">Your order</h3>
                <ul className="mt-2 space-y-1 text-[15px]">
                  {lines.map((line) => (
-@@ -2585,20 +3245,29 @@
+@@ -2585,20 +3272,29 @@
                      <span className="text-[var(--dim)]">{gbp(cuttingTotal)}</span>
                    </li>
                  )}
@@ -2006,7 +1380,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
                  {orderNote.trim() && (
                    <li className="flex items-baseline justify-between gap-3">
                      <span>What you wrote in the box</span>
-@@ -2609,16 +3278,15 @@
+@@ -2609,16 +3305,15 @@
                  )}
                </ul>
                <div className="mt-3 flex items-baseline justify-between border-t border-[var(--border)] pt-3">
@@ -2029,7 +1403,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
  
                <h3 className="mt-6 font-display text-lg font-bold">How do you want to pay?</h3>
                <p className="mt-1 text-sm text-[var(--dim)]">
-@@ -2697,11 +3365,10 @@
+@@ -2697,11 +3392,12 @@
                  <div className="mt-6 border-t border-[var(--border)] pt-4">
                    <h3 className="font-display text-lg font-bold">Order without an account</h3>
                    <p className="mt-1 text-sm text-[var(--dim)]">
@@ -2039,16 +1413,34 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
 -                    order goes straight to Decena staff as a guest order, and they will contact
 -                    you on that number to confirm the delivery charge (if any) and payment.
 +                    Don&apos;t want to register? You don&apos;t have to. Give your name, your
-+                    address and your mobile / WhatsApp number, and place your order. No account
-+                    is created, no password is asked, and no email is needed. Your order goes
-+                    straight to Decena staff as a guest order.
++                    address and your mobile / WhatsApp number, and place your order — no
++                    password is asked. Add your email below if you would like an account:
++                    we create it for you straight away, already approved, and keep this
++                    order under it, so your orders and receipts are saved in your account.
++                    No email? Your order still goes through as a guest order.
                    </p>
                    <div className="mt-4 grid gap-3 sm:grid-cols-2">
                      <div>
-@@ -2732,6 +3399,48 @@
+@@ -2731,6 +3427,63 @@
+                         placeholder="e.g. 07506 422783"
                        />
                      </div>
-                   </div>
++                    <div>
++                      <label className={labelClass} htmlFor="guest-order-email">
++                        Email (optional — for your account)
++                      </label>
++                      <input
++                        {...FIELDS.createGuestOrder.guestEmail}
++                        id="guest-order-email"
++                        className={inputClass}
++                        autoComplete="email"
++                        inputMode="email"
++                        value={guestEmail}
++                        onChange={(e) => setGuestEmail(e.target.value)}
++                        placeholder="you@example.co.uk"
++                      />
++                    </div>
++                  </div>
 +                  {fulfilment === "delivery" && (
 +                    <div className="mt-3">
 +                      <label className={labelClass} htmlFor="guest-order-address">
@@ -2090,11 +1482,10 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
 +                      onChange={(e) => setDeliveryAddress(e.target.value)}
 +                      placeholder="House number, street, town, postcode"
 +                    />
-+                  </div>
+                   </div>
                  </div>
                )}
- 
-@@ -2743,9 +3452,7 @@
+@@ -2743,9 +3496,7 @@
                >
                  {placeOrder.isPending || placeGuestOrder.isPending
                    ? "Placing your order…"
@@ -2105,7 +1496,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
                </button>
                <FieldError message={checkoutError} />
                {!user && (
-@@ -2761,6 +3468,8 @@
+@@ -2761,6 +3512,8 @@
            )}
          </>
        )}
@@ -2114,7 +1505,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
      </div>
    );
  }
-@@ -5069,6 +5778,8 @@
+@@ -5069,6 +5822,8 @@
  
        <MyDocuments token={token} />
  
@@ -2123,7 +1514,19 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        <MyWhatsapp token={token} />
  
        <form
-@@ -7611,8 +8322,9 @@
+@@ -5826,7 +6581,10 @@
+           <li>
+             <strong>Guest orders</strong> — if you order without an account, we store only the
+             name, mobile/WhatsApp number, delivery town and the items you ordered, on that order
+-            itself. No account is created. Only Decena staff can see a guest order, in their
++            itself. If you add your email at the checkout, we also create an account for you
++            with the name, email, phone number and address you gave, and keep the order in that
++            account — you set your own password later through “Forgot password” on the Sign in
++            page. With no email, no account is created. Only Decena staff can see a guest order, in their
+             dashboard; it is never shown in any customer&apos;s account unless you later register
+             and staff link that order to your new account at your request. We use those details
+             only to prepare, deliver and take payment for that order.
+@@ -7611,8 +8369,9 @@
          Find it fast — staff quick search
        </h2>
        <p className="mt-1 text-sm text-[var(--dim)]">
@@ -2135,7 +1538,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
        </p>
        <div className="mt-3">
          <label className={labelClass} htmlFor="staff-quick-search-input">
-@@ -7625,7 +8337,7 @@
+@@ -7625,7 +8384,7 @@
              className={`${inputClass} flex-1 text-lg`}
              type="search"
              autoComplete="off"
@@ -2144,7 +1547,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              value={query}
              onChange={(e) => setQuery(e.target.value)}
            />
-@@ -7674,7 +8386,7 @@
+@@ -7674,7 +8433,7 @@
            {data && !hasResults && (
              <p className="text-[var(--dim)]">
                No matches for “{trimmed}”. Try a customer name, email, phone number, an order
@@ -2153,7 +1556,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              </p>
            )}
            {data && data.customers.length > 0 && (
-@@ -7735,6 +8447,7 @@
+@@ -7735,6 +8494,7 @@
                        {order.paymentStatus === "paid" ? "Paid" : "Unpaid"}
                        {order.deliveryTown ? ` · ${order.deliveryTown}` : ""} ·{" "}
                        <strong>{gbp(order.totalPence)}</strong>
@@ -2161,7 +1564,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
                      </span>
                      <button
                        type="button"
-@@ -8612,8 +9325,23 @@
+@@ -8612,8 +9372,23 @@
                <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-sm font-semibold text-[var(--on-accent)]">
                  ★ Regular customer
                </span>
@@ -2185,7 +1588,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
            <p className="mt-1 text-sm text-[var(--dim)]">
              {ORDER_SOURCE_LABELS[order.source] ?? order.source} · placed{" "}
              {formatDateTime(order.createdAt)}
-@@ -8630,8 +9358,15 @@
+@@ -8630,8 +9405,15 @@
            <>
              <p className="text-[var(--dim)]">
                Guest order — no account. Mobile / WhatsApp: {order.customerPhone}
@@ -2202,7 +1605,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              <p className="text-[var(--dim)]">
                This order is not in any customer&apos;s private account. If this guest later
                registers, link it to their account below.
-@@ -8643,8 +9378,12 @@
+@@ -8643,8 +9425,12 @@
                {order.customerPhone} · {order.customerEmail}
              </p>
              <p className="text-[var(--dim)]">
@@ -2217,7 +1620,7 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
              </p>
            </>
          )}
-@@ -11541,6 +12280,171 @@
+@@ -11541,6 +12327,171 @@
    );
  }
  
@@ -2389,7 +1792,16 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
  function StaffView({
    token,
    user,
-@@ -11794,6 +12698,8 @@
+@@ -11750,7 +12701,7 @@
+             ["Staff quick search", "The search box at the very top of this staff page finds customers by name, email or phone, orders by reference or customer, and products by name — and its jump links take staff straight to creating an order for a customer, the orders dashboard, products & stock, the WhatsApp inbox, connection settings, accounts and the audit log in one tap. Searching is staff-only and audit-logged."],
+             ["Customer reviews & likes", "Customers leave a star rating (1–5) and a written review on any product or combo, and a review of the overall service on the shop front; guests review with just their name, and a signed-in customer's review carries their account name. Every review starts as waiting-for-approval and appears on the shop only once staff approve it in the Customer reviews section below — staff can also remove a review completely, which deletes it and takes it out of the average rating. Each product card shows its average rating from approved reviews, its approved reviews, and a Like button: one like per product per customer browser, tapping again removes it."],
+             ["Website traffic — Admin only", "The shop counts visits to the customer-facing pages (shop front, basket, Contact Us) and views of individual products and combos in its own database, using only an anonymous random marker from the visitor's browser — no third-party tracker, no names or personal details, and no link to any account. The figures (visits and unique visitors today, this week, this month and in total, the most-visited pages and the most-viewed products and combos) live in the Traffic section of the Admin page, for Admin accounts only; counting starts from when the feature was added."],
+-            ["Guest ordering (before Stage 6)", "A customer who does not want to register can order from the basket with only a name, mobile/WhatsApp number and delivery town — no account is created and no password is asked. The server prices the order exactly like a staff-created order (current prices, cutting £2 per box, free delivery over £100, otherwise the charge stays “to be confirmed” for staff). The order appears here as a guest order with its unpaid/paid status, separate from every customer's private account, and staff can link it to a customer account from the order card if that guest later registers."],
++            ["Guest ordering (before Stage 6)", "A customer who does not want to register can order from the basket with only a name, mobile/WhatsApp number and delivery town — no password is asked at checkout. If the guest adds an email that is not already on an account, the shop creates their account at checkout (active straight away — there is no approval step) and keeps the order in it; the customer sets a password later through Forgot password. With no email, the order appears here as a guest order with its unpaid/paid status, separate from every customer's private account, and staff can link it to a customer account from the order card if that guest later registers."],
+           ].map(([title, detail]) => (
+             <li key={title} className="flex gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+               <span aria-hidden="true" className="font-display text-lg font-extrabold text-[var(--accent)]">✓</span>
+@@ -11794,6 +12745,8 @@
  
        <StaffEmail token={token} />
  
@@ -2399,8 +1811,8 @@ diff -ruN a/client/src/App.tsx b/client/src/App.tsx
          <h2 id="accounts-heading" className="font-display text-xl font-bold">
            Accounts and roles
 diff -ruN a/runtime/db.ts b/runtime/db.ts
---- a/runtime/db.ts	2026-12-30 18:38:38.101879493 +0000
-+++ b/runtime/db.ts	2026-12-30 18:38:38.108772722 +0000
+--- a/runtime/db.ts	2026-12-30 18:50:47.102072278 +0000
++++ b/runtime/db.ts	2026-12-30 18:50:47.103635024 +0000
 @@ -1,7 +1,7 @@
  // The shop's own database for the standalone server: a local SQLite file
  // through libSQL — the same Drizzle driver family the Muse platform used
@@ -2410,12 +1822,936 @@ diff -ruN a/runtime/db.ts b/runtime/db.ts
  
  import { createClient } from "@libsql/client";
  import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
+diff -ruN a/server/src/actions.ts b/server/src/actions.ts
+--- a/server/src/actions.ts	2026-12-30 18:50:47.057398617 +0000
++++ b/server/src/actions.ts	2026-12-30 18:50:47.059398617 +0000
+@@ -86,11 +86,22 @@
+ // Government Gateway login or hand the pack to their accountant.
+ // Guest ordering (before Stage 6, at the owner's request): a customer who
+ // does not want to register can order from the basket with only a name,
+-// mobile/WhatsApp number and delivery town. No account is created and no
+-// password is asked; the order is stored as a guest order (user_id null,
+-// guest name/phone on the order) so it appears in the staff dashboard with
+-// its unpaid/paid status, separate from every customer's private account,
+-// until staff link it to an account if that guest later registers.
++// mobile/WhatsApp number and delivery town. No password is asked at
++// checkout. Auto-account (owner's instruction, 2026-12-30 evening): if
++// the guest gives an email address that does not already belong to an
++// account, an account is created for them at order placement — active
++// straight away (this codebase has no account-approval step; accounts
++// are live the moment they are created) — and the order is linked to
++// it, so the guest gets everything a registered customer gets. The
++// account is created with a random password nobody knows; the customer
++// claims it later through the ordinary "forgot password" code route on
++// the Sign in page (set a password, then sign in — their orders and
++// receipts are waiting in their account). If the email already belongs
++// to an account, no duplicate is created and the order stays a guest
++// order (staff can link it with staffLinkGuestOrder). With no email,
++// the order stays a guest order (user_id null, guest name/phone on the
++// order) and Find my receipt (order number + phone) is the way back to
++// it.
+ //
+ // Security model:
+ //   - Passwords: PBKDF2-SHA256 (100k iterations) with a per-user random salt;
+@@ -125,6 +136,11 @@
+ 
+ const CUTTING_PENCE = 200; // £2 per box
+ const FREE_DELIVERY_OVER_PENCE = 10000; // free delivery on orders over £100
++// Simple Flow (2026-12-30): the default delivery charge for a town with
++// no staff-set charge of its own — £10. Madam can set a different charge
++// per town in the Shop settings (shop_settings.delivery_charges); a
++// Collection order never has a delivery charge.
++const DEFAULT_DELIVERY_CHARGE_PENCE = 1000; // £10
+ const WHATSAPP_NUMBER = "447506422783";
+ const TOWNS = [
+   "Ipswich",
+@@ -1688,6 +1704,99 @@
+   return inserted;
+ }
+ 
++// ---------------------------------------------------------------------------
++// Simple Flow shop settings (2026-12-30): the single shop_settings row —
++// Madam's collection address, her delivery day/time wording, and the
++// per-town delivery charges. Same single-row settings pattern as the
++// WhatsApp / email settings.
++// ---------------------------------------------------------------------------
++
++type ShopSettingsRow = typeof schema.shopSettings.$inferSelect;
++
++async function ensureShopSettings(ctx: Ctx): Promise<ShopSettingsRow> {
++  const db = ctx.db<typeof schema>();
++  const [existing] = await db.select().from(schema.shopSettings).limit(1);
++  if (existing) return existing;
++  const [inserted] = await db.insert(schema.shopSettings).values({}).returning();
++  if (!inserted) throw new Error("Shop settings could not be prepared.");
++  return inserted;
++}
++
++// The stored charges are a JSON map of town -> pence. Anything unreadable
++// or missing falls back to the default charge, town by town — a bad
++// settings value must never break checkout.
++function deliveryChargesMap(row: ShopSettingsRow): Record<string, number> {
++  let parsed: unknown = null;
++  try {
++    parsed = JSON.parse(row.deliveryCharges) as unknown;
++  } catch {
++    parsed = null;
++  }
++  const map: Record<string, number> = {};
++  for (const town of TOWNS) {
++    const raw =
++      parsed !== null && typeof parsed === "object"
++        ? (parsed as Record<string, unknown>)[town]
++        : undefined;
++    map[town] =
++      typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 100000
++        ? raw
++        : DEFAULT_DELIVERY_CHARGE_PENCE;
++  }
++  return map;
++}
++
++const shopSettingsSchema = z.object({
++  collectionAddress: z.string(),
++  deliveryInfo: z.string(),
++  deliveryCharges: z.array(z.object({ town: z.string(), chargePence: z.number() })),
++  freeDeliveryOverPence: z.number(),
++  defaultDeliveryChargePence: z.number(),
++});
++
++function toShopSettings(
++  row: ShopSettingsRow,
++): z.infer<typeof shopSettingsSchema> {
++  const map = deliveryChargesMap(row);
++  return {
++    collectionAddress: row.collectionAddress,
++    deliveryInfo: row.deliveryInfo,
++    deliveryCharges: TOWNS.map((town) => ({
++      town,
++      chargePence: map[town] ?? DEFAULT_DELIVERY_CHARGE_PENCE,
++    })),
++    freeDeliveryOverPence: FREE_DELIVERY_OVER_PENCE,
++    defaultDeliveryChargePence: DEFAULT_DELIVERY_CHARGE_PENCE,
++  };
++}
++
++// The ONE delivery-charge rule for the simple checkout, used by guest
++// and signed-in order placement alike: Collection is always £0; a
++// delivery order over the free-delivery threshold is £0; anything else
++// pays its town's charge (default £10). Never null — the customer sees
++// the full total, delivery included, BEFORE they pay.
++function simpleDeliveryPence(args: {
++  fulfilment: string;
++  deliveryTown: string;
++  goodsPence: number;
++  charges: Record<string, number>;
++}): number {
++  if (args.fulfilment === "collection") return 0;
++  if (args.goodsPence > FREE_DELIVERY_OVER_PENCE) return 0;
++  return args.charges[args.deliveryTown] ?? DEFAULT_DELIVERY_CHARGE_PENCE;
++}
++
++// Phone comparison for the Find-my-receipt lookup: digits only, with a
++// UK trunk/country-code normalisation so "07506…", "+44 7506…" and
++// "447506…" all match the number on the order.
++function normalisePhoneDigits(value: string): string {
++  let digits = value.replace(/\D/g, "");
++  if (digits.startsWith("44") && digits.length >= 12) {
++    digits = `0${digits.slice(2)}`;
++  }
++  return digits;
++}
++
+ async function ensureEmailAddresses(ctx: Ctx): Promise<EmailAddressRow[]> {
+   const db = ctx.db<typeof schema>();
+   const existing = await db
+@@ -2166,6 +2275,22 @@
+   // this order is marked Regular by staff/Admin, so staff see a Regular
+   // badge on the order. Guests are never Regulars.
+   customerIsRegular: z.boolean(),
++  // Simple Flow (2026-12-30): the order's place in the staff queue —
++  // 1, 2, 3 … in arrival order across all orders (0 when the caller did
++  // not compute it). Madam matches a collecting customer by this number,
++  // by the customer's name, by the order reference or by the receipt
++  // number.
++  queueNumber: z.number(),
++  // "delivery" or "collection" (Simple Flow): collection orders carry a
++  // Collection badge on the staff side and no delivery charge.
++  fulfilment: z.string(),
++  // The address the customer gave at checkout for THIS order (a guest's
++  // guestAddress, or a signed-in customer's deliveryAddress; "" when the
++  // order predates the Simple Flow — staff then use the account address).
++  orderAddress: z.string(),
++  // The latest receipt number issued for this order (RCT-…), or null
++  // until a payment has been made and a receipt issued.
++  receiptNumber: z.string().nullable(),
+   // The way the customer chose to pay at the basket checkout ("" when
+   // they did not choose there — e.g. a staff-keyed WhatsApp order).
+   paymentChoice: z.string(),
+@@ -2232,6 +2357,7 @@
+ async function toStaffOrder(
+   ctx: Ctx,
+   row: OrderRow,
++  queueNumber = 0,
+ ): Promise<z.infer<typeof staffOrderSchema>> {
+   const db = ctx.db<typeof schema>();
+   const customer =
+@@ -2269,6 +2395,12 @@
+     .select({ packed: schema.packingItems.packed })
+     .from(schema.packingItems)
+     .where(eq(schema.packingItems.orderId, row.id));
++  const [latestReceipt] = await db
++    .select({ number: schema.receipts.number })
++    .from(schema.receipts)
++    .where(eq(schema.receipts.orderId, row.id))
++    .orderBy(desc(schema.receipts.id))
++    .limit(1);
+   return {
+     id: row.id,
+     reference: row.reference,
+@@ -2288,6 +2420,10 @@
+     paymentStatus: row.paymentStatus,
+     isTestOrder: row.isTestOrder,
+     customerIsRegular: isGuest ? false : (customer?.isRegular ?? false),
++    queueNumber,
++    fulfilment: row.fulfilment,
++    orderAddress: isGuest ? row.guestAddress : row.deliveryAddress,
++    receiptNumber: latestReceipt?.number || null,
+     paymentChoice: row.paymentChoice,
+     deliveryTown: row.deliveryTown,
+     deliveryNote: row.deliveryNote,
+@@ -2986,7 +3122,10 @@
+   // charge stays; an order that was free only because it was over £100
+   // goes back to "to be confirmed" if it drops to £100 or under.
+   let deliveryPence: number | null;
+-  if (goodsPence > FREE_DELIVERY_OVER_PENCE) {
++  if (order.fulfilment === "collection") {
++    // Simple Flow: a collection order never gains a delivery charge.
++    deliveryPence = 0;
++  } else if (goodsPence > FREE_DELIVERY_OVER_PENCE) {
+     deliveryPence = 0;
+   } else if (order.deliveryPence === 0 && order.totalPence - (order.deliveryPence ?? 0) > FREE_DELIVERY_OVER_PENCE) {
+     deliveryPence = null;
+@@ -4400,6 +4539,20 @@
+ // secret, so a customer can never be charged twice for one invoice by
+ // tapping Pay twice. Choosing card cancels any pay-on-delivery choice
+ // still waiting, so an invoice has only one live payment path.
++// Auto-account (2026-12-30): an order placed by a guest at the basket
++// checkout carries the guest's name and mobile on the order itself —
++// only createGuestOrder ever sets them. Linking that order afterwards
++// (to the account auto-created at the same checkout, or by staff with
++// staffLinkGuestOrder) does not change who the order belongs to, so
++// the guest payment routes — reached by the invoice payment link,
++// which is the guest's own credential — keep recognising it via this
++// test instead of the invoice's userId alone. An order placed while
++// signed in never carries guest details, so an account customer's
++// invoice is still refused by those routes, exactly as before.
++function isGuestPlacedOrder(order: OrderRow): boolean {
++  return order.guestPhone.trim() !== "";
++}
++
+ async function startCardCheckout(
+   ctx: Ctx,
+   args: {
+@@ -8840,9 +8993,17 @@
+             return row.status === "cancelled";
+         }
+       };
++      // Simple Flow: the staff queue number — every order's place in
++      // arrival order (1, 2, 3 …) across all orders, so the number a
++      // collecting customer quotes is the number Madam sees, whichever
++      // filter she is looking at.
++      const arrivalRows = [...rows].sort(
++        (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id - b.id,
++      );
++      const queueById = new Map(arrivalRows.map((row, index) => [row.id, index + 1]));
+       const orders: z.infer<typeof staffOrderSchema>[] = [];
+       for (const row of rows.filter(matches)) {
+-        orders.push(await toStaffOrder(ctx, row));
++        orders.push(await toStaffOrder(ctx, row, queueById.get(row.id) ?? 0));
+       }
+       await audit(
+         ctx,
+@@ -9262,11 +9423,27 @@
+ 
+   createGuestOrder: defineAction({
+     description:
+-      "Guest ordering (no account): places an order from the basket checkout with only the guest's name, mobile/WhatsApp number and delivery town — no account is created and no password is asked. The server prices every line from the products' current prices, checks stock, adds cutting at £2 per box, and applies the delivery rules (free over £100; at £100 or under the charge stays 'to be confirmed' for staff). The way the guest chose to pay at the checkout (card, Apple Pay, Google Pay, Klarna, Clearpay, PayPal or pay on delivery) is saved on the order, shown to staff on the order card, and carried through so the payment step opens with it already selected. Two ways to pay (2026-12-30): if the guest also chose Pay now (paymentTiming 'pay_now') with a card/online way, the automatic invoice is auto-approved at order placement (recorded as auto-approved at checkout, audit-logged) and the guest can pay immediately from the payment link returned in the response; otherwise the invoice stays a draft until staff approve it (Way 2), or the guest pays on delivery. The order is stored as a guest order (no account) so it appears in the staff dashboard as unpaid, separate from every customer's private account, and an order alert with its details is automatically created for the business WhatsApp number +44 7506 422783 through the Stage 4 system (simulated on staging). The deliveryNote carries anything the guest wrote in the basket's write-in box ('Anything else you need? Write it here'); it is stored on the order, shown to staff on the order card and included in the business WhatsApp alert. Audit-logged.",
++      "Guest ordering: places an order from the basket checkout with the guest's name, full address, mobile/WhatsApp number and — for delivery — their delivery town, all in the one checkout — no password is asked at checkout. Auto-account (owner's instruction, 2026-12-30): if the guest also gives an email address that does not already belong to an account, a customer account is created for them at placement — active straight away (accounts in this shop are live on creation; there is no approval queue) — and the order (with its invoice, payments and receipts) is linked to that account, so the guest gets everything a registered customer gets. The account's password is a random value nobody knows; the customer claims the account later through the ordinary forgot-password code route on the Sign in page. If the email already belongs to an account, no duplicate is made and the order stays a guest order. With no email, the order is a plain guest order as before. Simple Flow (2026-12-30): the customer chooses Delivery or Collection in the checkout; the server prices every line from the products' current prices, checks stock, adds cutting at £2 per box, and settles the delivery charge BEFORE the order is placed (the town's charge from the Shop settings, default £10; free over £100; always £0 for Collection), so the total the guest sees and pays includes delivery. The way the guest chose to pay at the checkout (card, Apple Pay, Google Pay, Klarna, Clearpay, PayPal or pay on delivery) is saved on the order, shown to staff on the order card, and carried through so the payment step opens with it already selected. Two ways to pay (2026-12-30): if the guest also chose Pay now (paymentTiming 'pay_now') with a card/online way, the automatic invoice is auto-approved at order placement (recorded as auto-approved at checkout, audit-logged) and the guest can pay immediately from the payment link returned in the response; otherwise the invoice stays a draft until staff approve it (Way 2), or the guest pays on delivery. The order appears in the staff dashboard as unpaid — under the guest's own new account when one was auto-created, otherwise as a guest order separate from every customer's private account — and an order alert with its details is automatically created for the business WhatsApp number +44 7506 422783 through the Stage 4 system (simulated on staging). The deliveryNote carries anything the guest wrote in the basket's write-in box ('Anything else you need? Write it here'); it is stored on the order, shown to staff on the order card and included in the business WhatsApp alert. Audit-logged.",
+     request: z.object({
+       guestName: z.string().trim().min(2).max(120),
+       guestPhone: z.string().trim().min(7).max(30),
+-      deliveryTown: z.string().trim().min(1).max(60),
++      // Simple Flow (2026-12-30): the guest's full address, asked at the
++      // same checkout as name and phone. Required for a delivery order;
++      // a collection order may leave it out.
++      guestAddress: z.string().trim().max(400).default(""),
++      // Auto-account (2026-12-30): the guest's email, OPTIONAL — never
++      // required to order. If it is a valid address that does not
++      // already belong to an account, an account is created for the
++      // guest at placement and the order is linked to it. An address
++      // that is not a valid email is simply ignored (checkout never
++      // fails over it); validation is done by hand in the handler, not
++      // by the schema, for exactly that reason.
++      guestEmail: z.string().trim().max(200).default(""),
++      // Simple Flow: "delivery" (default) or "collection". The town is
++      // chosen INSIDE the checkout now and is only needed for delivery;
++      // older clients that always send a town are unaffected.
++      fulfilment: z.enum(["delivery", "collection"]).default("delivery"),
++      deliveryTown: z.string().trim().max(60).default(""),
+       items: z
+         .array(
+           z.object({
+@@ -9289,13 +9466,24 @@
+       deliveryPence: z.number().nullable(),
+       payNow: z.boolean(),
+       invoiceNumber: z.string().nullable(),
++      invoiceId: z.number().nullable(),
+       paymentLink: z.string().nullable(),
++      // Auto-account (2026-12-30): true when this order created the
++      // guest a customer account (active straight away) and was linked
++      // to it; accountEmail is the address the account was created
++      // under. Both stay false/null for a plain guest order and when
++      // the email already belonged to an account.
++      accountCreated: z.boolean(),
++      accountEmail: z.string().nullable(),
+     }),
+     async handler(ctx, args) {
+       const db = ctx.db<typeof schema>();
+-      if (!TOWNS.includes(args.deliveryTown)) {
++      if (args.fulfilment === "delivery" && !TOWNS.includes(args.deliveryTown)) {
+         throw new Error("Choose one of the delivery towns.");
+       }
++      if (args.fulfilment === "delivery" && args.guestAddress.trim().length < 5) {
++        throw new Error("Enter your full address so we know where to deliver.");
++      }
+       if (args.paymentTiming === "pay_later" && args.paymentChoice && args.paymentChoice !== "pay_on_delivery") {
+         throw new Error(
+           "Order now, pay later is for Decena Regular customers with an account — please choose Pay now, or pay on delivery.",
+@@ -9348,8 +9536,19 @@
+       }
+       const cuttingPence = args.cuttingBoxes * CUTTING_PENCE;
+       const goodsPence = itemsPence + cuttingPence;
+-      const deliveryPence = goodsPence > FREE_DELIVERY_OVER_PENCE ? 0 : null;
+-      const totalPence = goodsPence + (deliveryPence ?? 0);
++      // Simple Flow: the delivery charge is settled HERE, before the
++      // order is placed — the town's charge from the Shop settings
++      // (default £10), free over £100, always £0 for collection — so the
++      // total the guest sees and pays includes delivery. Never "to be
++      // confirmed" any more.
++      const shopSettingsRow = await ensureShopSettings(ctx);
++      const deliveryPence = simpleDeliveryPence({
++        fulfilment: args.fulfilment,
++        deliveryTown: args.deliveryTown,
++        goodsPence,
++        charges: deliveryChargesMap(shopSettingsRow),
++      });
++      const totalPence = goodsPence + deliveryPence;
+       const reference = await nextOrderReference(ctx);
+       const [order] = await db
+         .insert(schema.orders)
+@@ -9357,6 +9556,8 @@
+           userId: null,
+           guestName: args.guestName,
+           guestPhone: args.guestPhone,
++          guestAddress: args.guestAddress,
++          fulfilment: args.fulfilment,
+           reference,
+           status: "new",
+           source: "online",
+@@ -9395,7 +9596,7 @@
+         null,
+         `Guest: ${args.guestName}`,
+         "guest_order_created",
+-        `Guest order ${reference} placed by ${args.guestName} (${args.guestPhone}) for delivery to ${args.deliveryTown} — ${lines.length} item line(s), total £${gbpText(totalPence)}. No account created.${
++        `Guest order ${reference} placed by ${args.guestName} (${args.guestPhone}) for delivery to ${args.deliveryTown} — ${lines.length} item line(s), total £${gbpText(totalPence)}.${
+           args.paymentChoice
+             ? ` At the basket checkout they chose to pay by ${checkoutChoiceLabel(args.paymentChoice)}.`
+             : ""
+@@ -9430,6 +9631,90 @@
+         // The order is saved either way; staff can generate the invoice
+         // from the order card.
+       }
++      // Auto-account (owner's instruction, 2026-12-30 evening): "people
++      // that not registered, you just put account. Let them approve for
++      // them." If the guest gave an email that does not already belong
++      // to an account, create their account NOW — active straight away
++      // (this codebase has no approval/status field: an account is live
++      // the moment it is created, exactly like a self-registration) —
++      // and link this order, its invoice, payments and receipts to it
++      // (the same linking staffLinkGuestOrder does by hand), so the
++      // guest gets everything a registered customer gets. The password
++      // is a random value nobody knows — never the guest's name, phone
++      // or anything guessable, and nothing is emailed (the shop's email
++      // is simulated). The customer claims the account later through
++      // the ordinary forgot-password code route on the Sign in page:
++      // set a password, sign in, and this order is in their account.
++      // If the email already belongs to an account: no duplicate, no
++      // failure — the order stays a guest order (linking on an
++      // unverified typed email alone would let anyone drop orders into
++      // someone else's account; staff can link it by hand instead).
++      // A failure here never blocks the order itself.
++      let accountCreated = false;
++      let accountEmail: string | null = null;
++      let linkedUserId: number | null = null;
++      const guestEmail = args.guestEmail.trim().toLowerCase();
++      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail)) {
++        try {
++          const [existingUser] = await db
++            .select()
++            .from(schema.users)
++            .where(eq(schema.users.email, guestEmail))
++            .limit(1);
++          if (!existingUser) {
++            const salt = randomHex(16);
++            const passwordHash = await hashPassword(randomHex(32), salt);
++            const [newUser] = await db
++              .insert(schema.users)
++              .values({
++                fullName: args.guestName,
++                email: guestEmail,
++                phone: args.guestPhone,
++                address: args.guestAddress,
++                postcode: "",
++                passwordHash,
++                passwordSalt: salt,
++                role: "customer",
++                whatsappConsent: false,
++              })
++              .returning();
++            if (newUser) {
++              await db
++                .update(schema.orders)
++                .set({ userId: newUser.id, updatedAt: new Date() })
++                .where(eq(schema.orders.id, order.id));
++              await db
++                .update(schema.invoices)
++                .set({ userId: newUser.id })
++                .where(eq(schema.invoices.orderId, order.id));
++              await db
++                .update(schema.payments)
++                .set({ userId: newUser.id })
++                .where(eq(schema.payments.orderId, order.id));
++              await db
++                .update(schema.receipts)
++                .set({ userId: newUser.id })
++                .where(eq(schema.receipts.orderId, order.id));
++              accountCreated = true;
++              accountEmail = guestEmail;
++              linkedUserId = newUser.id;
++              await audit(
++                ctx,
++                newUser.id,
++                guestEmail,
++                "account_created_at_checkout",
++                `Account created automatically at guest checkout for ${args.guestName} (${args.guestPhone}) and approved/active straight away — no staff approval step exists or was needed. Guest order ${reference} linked to the account. The password is a random value nobody knows; the customer sets their own through the forgot-password code route on the Sign in page.`,
++              );
++            }
++          }
++        } catch {
++          // The order is saved either way; it simply stays a guest
++          // order, and Find my receipt still reaches it.
++          accountCreated = false;
++          accountEmail = null;
++          linkedUserId = null;
++        }
++      }
+       // well: an automatic Stage 4 order alert is created for
+       // +44 7506 422783, exactly like a registered customer's order. A
+       // failure here never blocks the order itself.
+@@ -9472,12 +9757,20 @@
+         }
+       }
+       // Stage 9: the order confirmation also goes by email, alongside
+-      // the WhatsApp alert. A guest order has no email address, so the
+-      // send is recorded as failed with the fallback noted (the business
+-      // WhatsApp alert and the guest's mobile). It never blocks the order.
++      // the WhatsApp alert. A guest order with no auto-created account
++      // has no email address, so the send is recorded as failed with
++      // the fallback noted (the business WhatsApp alert and the guest's
++      // mobile); with one, it is recorded against the account's email.
++      // Either way the send is simulated and never blocks the order.
+       try {
+         await sendOrderConfirmationEmail(ctx, {
+-          order,
++          // When the auto-account step linked the order, the
++          // confirmation is recorded against that account's email (the
++          // send itself is simulated — email hosting is not connected);
++          // otherwise the order is a plain guest order and the send is
++          // recorded as failed with the WhatsApp/phone fallback, as
++          // before.
++          order: linkedUserId !== null ? { ...order, userId: linkedUserId } : order,
+           itemsSummary: lines.map((line) => `${line.quantity} × ${line.name}`).join("; "),
+           actorUserId: null,
+           actorLabel: `Guest: ${args.guestName}`,
+@@ -9496,17 +9789,25 @@
+           guestInvoice !== null &&
+           isPayNowOrder({ paymentTiming: args.paymentTiming, paymentChoice: args.paymentChoice }),
+         invoiceNumber: guestInvoice?.number ?? null,
++        invoiceId: guestInvoice?.id ?? null,
+         paymentLink: guestInvoice?.paymentLink ?? null,
++        accountCreated,
++        accountEmail,
+       };
+     },
+   }),
+ 
+   placeOrder: defineAction({
+     description:
+-      "Basket checkout (signed-in customer): places an order from the customer's own saved basket at the checkout step. The server reads the basket itself (never trusting the browser), prices every line from the products' current prices, checks stock, adds cutting at £2 per box, and applies the delivery rules (free over £100; at £100 or under the charge stays 'to be confirmed' for staff). The way the customer chose to pay at the checkout (card, Apple Pay, Google Pay, Klarna, Clearpay, PayPal or pay on delivery) is saved on the order, shown to staff on the order card, and carried through so the payment step opens with it already selected. Two ways to pay (2026-12-30): if the customer also chose Pay now (paymentTiming 'pay_now') with a card/online way, the automatic invoice is auto-approved at order placement (recorded as auto-approved at checkout, audit-logged) and the customer can pay immediately; otherwise the invoice stays a draft until staff approve it (Way 2), or the customer pays on delivery. The order starts 'new' and 'unpaid', its first invoice version is created automatically (Stage 6), an order alert is created for the business WhatsApp number +44 7506 422783 through the Stage 4 system (simulated on staging), and the customer's basket is emptied. The deliveryNote carries anything the customer wrote in the basket's write-in box ('Anything else you need? Write it here' — an item they could not find, a swap, or their order in their own words); it is stored on the order, shown to staff on the order card and included in the business WhatsApp alert. Audit-logged.",
++      "Basket checkout (signed-in customer): places an order from the customer's own saved basket at the checkout step. The server reads the basket itself (never trusting the browser), prices every line from the products' current prices, checks stock, adds cutting at £2 per box, and — Simple Flow (2026-12-30) — settles the delivery charge BEFORE the order is placed, exactly as for guests: the customer chooses Delivery or Collection and gives the address for this order in the one checkout; the town's charge comes from the Shop settings (default £10), free over £100, always £0 for Collection, included in the total before they pay. The way the customer chose to pay at the checkout (card, Apple Pay, Google Pay, Klarna, Clearpay, PayPal or pay on delivery) is saved on the order, shown to staff on the order card, and carried through so the payment step opens with it already selected. Two ways to pay (2026-12-30): if the customer also chose Pay now (paymentTiming 'pay_now') with a card/online way, the automatic invoice is auto-approved at order placement (recorded as auto-approved at checkout, audit-logged) and the customer can pay immediately; otherwise the invoice stays a draft until staff approve it (Way 2), or the customer pays on delivery. The order starts 'new' and 'unpaid', its first invoice version is created automatically (Stage 6), an order alert is created for the business WhatsApp number +44 7506 422783 through the Stage 4 system (simulated on staging), and the customer's basket is emptied. The deliveryNote carries anything the customer wrote in the basket's write-in box ('Anything else you need? Write it here' — an item they could not find, a swap, or their order in their own words); it is stored on the order, shown to staff on the order card and included in the business WhatsApp alert. Audit-logged.",
+     request: z.object({
+       token: z.string().min(1),
+-      deliveryTown: z.string().trim().min(1).max(60),
++      // Simple Flow (2026-12-30): the town is chosen inside the checkout
++      // and is only needed for delivery; deliveryAddress is the address
++      // for THIS order (empty falls back to the account address).
++      fulfilment: z.enum(["delivery", "collection"]).default("delivery"),
++      deliveryTown: z.string().trim().max(60).default(""),
++      deliveryAddress: z.string().trim().max(400).default(""),
+       cuttingBoxes: z.number().int().min(0).max(200).default(0),
+       deliveryNote: z.string().trim().max(500).default(""),
+       paymentChoice: checkoutPaymentChoiceEnum,
+@@ -9520,6 +9821,7 @@
+       deliveryPence: z.number().nullable(),
+       payNow: z.boolean(),
+       invoiceNumber: z.string().nullable(),
++      invoiceId: z.number().nullable(),
+       paymentLink: z.string().nullable(),
+     }),
+     async handler(ctx, args) {
+@@ -9534,7 +9836,7 @@
+           "Order now, pay later is for Decena Regular customers — please choose Pay now, or pay on delivery.",
+         );
+       }
+-      if (!TOWNS.includes(args.deliveryTown)) {
++      if (args.fulfilment === "delivery" && !TOWNS.includes(args.deliveryTown)) {
+         throw new Error("Choose one of the delivery towns.");
+       }
+       const basketRows = await db
+@@ -9579,13 +9881,25 @@
+       }
+       const cuttingPence = args.cuttingBoxes * CUTTING_PENCE;
+       const goodsPence = itemsPence + cuttingPence;
+-      const deliveryPence = goodsPence > FREE_DELIVERY_OVER_PENCE ? 0 : null;
+-      const totalPence = goodsPence + (deliveryPence ?? 0);
++      // Simple Flow: delivery charge settled at placement, exactly as
++      // for guests — town charge from the Shop settings (default £10),
++      // free over £100, £0 for collection; included in the total before
++      // the customer pays.
++      const shopSettingsRow = await ensureShopSettings(ctx);
++      const deliveryPence = simpleDeliveryPence({
++        fulfilment: args.fulfilment,
++        deliveryTown: args.deliveryTown,
++        goodsPence,
++        charges: deliveryChargesMap(shopSettingsRow),
++      });
++      const totalPence = goodsPence + deliveryPence;
+       const reference = await nextOrderReference(ctx);
+       const [order] = await db
+         .insert(schema.orders)
+         .values({
+           userId: user.id,
++          deliveryAddress: args.deliveryAddress,
++          fulfilment: args.fulfilment,
+           reference,
+           status: "new",
+           source: "online",
+@@ -9728,6 +10042,7 @@
+           placedInvoice !== null &&
+           isPayNowOrder({ paymentTiming: args.paymentTiming, paymentChoice: args.paymentChoice }),
+         invoiceNumber: placedInvoice?.number ?? null,
++        invoiceId: placedInvoice?.id ?? null,
+         paymentLink: placedInvoice?.paymentLink ?? null,
+       };
+     },
+@@ -9825,6 +10140,9 @@
+           paymentStatus: z.string(),
+           totalPence: z.number(),
+           deliveryTown: z.string(),
++          // Simple Flow: the order's latest receipt number ("" until a
++          // receipt exists) — staff can search by it too.
++          receiptNumber: z.string(),
+         }),
+       ),
+       products: z.array(
+@@ -9843,6 +10161,18 @@
+       const staff = await requireStaff(ctx, args.token);
+       const needle = args.query.trim().toLowerCase();
+       const digits = needle.replace(/\D/g, "");
++      // Simple Flow: orders are also findable by RECEIPT number — load
++      // the receipt numbers once and match orders against them.
++      const receiptRows = await db
++        .select({ orderId: schema.receipts.orderId, number: schema.receipts.number })
++        .from(schema.receipts)
++        .orderBy(desc(schema.receipts.id));
++      const receiptByOrder = new Map<number, string>();
++      for (const receipt of receiptRows) {
++        if (!receiptByOrder.has(receipt.orderId)) {
++          receiptByOrder.set(receipt.orderId, receipt.number);
++        }
++      }
+ 
+       // Customers — by name, email or phone (digits compared without spaces).
+       const userRows = await db
+@@ -9875,6 +10205,8 @@
+       const orders = orderRows
+         .filter((o) => {
+           if (o.reference.toLowerCase().includes(needle)) return true;
++          const receiptNumber = receiptByOrder.get(o.id);
++          if (receiptNumber && receiptNumber.toLowerCase().includes(needle)) return true;
+           if (o.userId === null) {
+             if (o.guestName.toLowerCase().includes(needle)) return true;
+             if (o.guestPhone.toLowerCase().includes(needle)) return true;
+@@ -9901,6 +10233,7 @@
+               paymentStatus: o.paymentStatus,
+               totalPence: o.totalPence,
+               deliveryTown: o.deliveryTown,
++              receiptNumber: receiptByOrder.get(o.id) ?? "",
+             };
+           }
+           const cust = userById.get(o.userId);
+@@ -9913,6 +10246,7 @@
+             paymentStatus: o.paymentStatus,
+             totalPence: o.totalPence,
+             deliveryTown: o.deliveryTown,
++            receiptNumber: receiptByOrder.get(o.id) ?? "",
+           };
+         });
+ 
+@@ -10757,7 +11091,7 @@
+ 
+   chooseGuestPayOnDelivery: defineAction({
+     description:
+-      "Stage 7 (guest, no account): a guest chooses pay on delivery — cash or card at the door — for their guest order's approved invoice, identified by the secure payment link on the invoice itself, which is the guest's credential. This is the separate non-Stripe option, the guest twin of the signed-in customer's choice: no payment is taken now, the order stays unpaid, and it is marked Paid only when staff record the delivery payment. Choosing it cancels any open card checkout for the invoice; repeating the choice returns the existing record (updating cash/card if it changed). Only a guest invoice (no account) can be paid this way — an account customer's invoice is refused, so the link can never be used on someone else's account.",
++      "Stage 7 (guest, no account): a guest chooses pay on delivery — cash or card at the door — for their guest order's approved invoice, identified by the secure payment link on the invoice itself, which is the guest's credential. This is the separate non-Stripe option, the guest twin of the signed-in customer's choice: no payment is taken now, the order stays unpaid, and it is marked Paid only when staff record the delivery payment. Choosing it cancels any open card checkout for the invoice; repeating the choice returns the existing record (updating cash/card if it changed). Only a guest-placed order's invoice can be paid this way (including one since linked to the guest's own auto-created account) — an invoice for an order placed while signed in is refused, so the link can never be used on someone else's account.",
+     request: z.object({
+       paymentLink: z.string().trim().min(10).max(400),
+       choice: z.enum(["cash", "card"]),
+@@ -10773,14 +11107,19 @@
+       if (!invoice) {
+         throw new Error("That payment link was not recognised. Check the link on your invoice message and try again, or message Decena on WhatsApp and we will send it again.");
+       }
+-      if (invoice.userId !== null) {
+-        throw new Error("That invoice belongs to a customer with an account — they pay from their own account, where only they can reach it.");
+-      }
+       const [order] = await db
+         .select()
+         .from(schema.orders)
+         .where(eq(schema.orders.id, invoice.orderId))
+         .limit(1);
++      // Auto-account (2026-12-30): the test is whether the ORDER was
++      // placed by a guest, not whether the invoice has since been
++      // linked to the guest's own auto-created account — the link is
++      // the guest's credential either way. An invoice for an order
++      // placed while signed in is still refused here.
++      if (!order || !isGuestPlacedOrder(order)) {
++        throw new Error("That invoice belongs to a customer with an account — they pay from their own account, where only they can reach it.");
++      }
+       const payment = await choosePayOnDeliveryInternal(ctx, {
+         invoice,
+         choice: args.choice,
+@@ -10795,7 +11134,7 @@
+ 
+   getGuestPaymentInfo: defineAction({
+     description:
+-      "Stage 7 (guest, no account): looks up a guest invoice by its secure payment link — the link is the guest's credential — so the guest payment panel can show which invoice the link belongs to and open the payment with the way the guest chose to pay at the basket checkout already selected. Returns found=false for an unrecognised link instead of throwing, and never returns anything about an account customer's invoice (an account invoice's link is refused here — account customers pay from their own account). Read-only; nothing is written or audit-logged.",
++      "Stage 7 (guest, no account): looks up a guest invoice by its secure payment link — the link is the guest's credential — so the guest payment panel can show which invoice the link belongs to and open the payment with the way the guest chose to pay at the basket checkout already selected. Returns found=false for an unrecognised link instead of throwing, and never returns anything about an invoice for an order placed while signed in (its link is refused here — account customers pay from their own account); a guest-placed order stays reachable by its link even after it is linked to the guest's own auto-created account. Read-only; nothing is written or audit-logged.",
+     request: z.object({
+       paymentLink: z.string().trim().min(10).max(400),
+     }),
+@@ -10824,13 +11163,16 @@
+         .from(schema.invoices)
+         .where(eq(schema.invoices.paymentLink, args.paymentLink))
+         .limit(1);
+-      if (!invoice || invoice.userId !== null) return empty;
++      if (!invoice) return empty;
+       const [order] = await db
+         .select()
+         .from(schema.orders)
+         .where(eq(schema.orders.id, invoice.orderId))
+         .limit(1);
+-      if (!order) return empty;
++      // Auto-account (2026-12-30): guest-placed orders stay reachable
++      // by their link even after linking to the guest's own account;
++      // orders placed while signed in are still refused here.
++      if (!order || !isGuestPlacedOrder(order)) return empty;
+       return {
+         found: true,
+         invoiceNumber: invoice.number,
+@@ -10842,6 +11184,210 @@
+       };
+     },
+   }),
++
++  getShopSettings: defineAction({
++    description:
++      "Simple Flow (2026-12-30), public: the shop's simple-checkout settings a customer needs before paying — the delivery charge for each town (default £10, set by Madam in the Shop settings), the free-delivery threshold, Madam's delivery day/time wording, and the collection address shown on Collection receipts. No private data: exactly what the checkout and receipt pages display.",
++    request: z.object({}),
++    response: z.object({ settings: shopSettingsSchema }),
++    async handler(ctx) {
++      const row = await ensureShopSettings(ctx);
++      return { settings: toShopSettings(row) };
++    },
++  }),
++
++  staffGetShopSettings: defineAction({
++    description:
++      "Staff only (Simple Flow, 2026-12-30): returns the Shop settings — the per-town delivery charges (default £10 each), the collection address printed on Collection receipts, and Madam's delivery day/time wording for receipts.",
++    request: z.object({ token: z.string().min(1) }),
++    response: z.object({ settings: shopSettingsSchema }),
++    async handler(ctx, args) {
++      await requireStaff(ctx, args.token);
++      const row = await ensureShopSettings(ctx);
++      return { settings: toShopSettings(row) };
++    },
++  }),
++
++  staffUpdateShopSettings: defineAction({
++    description:
++      "Staff only (Simple Flow, 2026-12-30): saves the Shop settings — a delivery charge in pence for every delivery town (0 is allowed; free delivery over £100 still applies on top), the collection address printed on Collection receipts (Madam's real collection address — until she sets it, receipts carry the clearly-marked not-set placeholder), and the delivery day/time wording shown on receipts. Audit-logged.",
++    request: z.object({
++      token: z.string().min(1),
++      collectionAddress: z.string().trim().max(400),
++      deliveryInfo: z.string().trim().max(400),
++      deliveryCharges: z
++        .array(
++          z.object({
++            town: z.string().min(1).max(60),
++            chargePence: z.number().int().min(0).max(100000),
++          }),
++        )
++        .min(1)
++        .max(20),
++    }),
++    response: z.object({ settings: shopSettingsSchema }),
++    async handler(ctx, args) {
++      const db = ctx.db<typeof schema>();
++      const staff = await requireStaff(ctx, args.token);
++      const map: Record<string, number> = {};
++      for (const entry of args.deliveryCharges) {
++        if (!TOWNS.includes(entry.town)) {
++          throw new Error(`"${entry.town}" is not one of the delivery towns.`);
++        }
++        map[entry.town] = entry.chargePence;
++      }
++      const current = await ensureShopSettings(ctx);
++      const [updated] = await db
++        .update(schema.shopSettings)
++        .set({
++          collectionAddress: args.collectionAddress,
++          deliveryInfo: args.deliveryInfo,
++          deliveryCharges: JSON.stringify(map),
++          updatedAt: new Date(),
++        })
++        .where(eq(schema.shopSettings.id, current.id))
++        .returning();
++      if (!updated) throw new Error("The Shop settings could not be saved. Please try again.");
++      await audit(
++        ctx,
++        staff.id,
++        staff.email,
++        "shop_settings_updated",
++        `Shop settings (Simple Flow) saved. Collection address: ${args.collectionAddress === "" ? "not set" : args.collectionAddress}. Delivery info: ${args.deliveryInfo === "" ? "not set" : args.deliveryInfo}. Delivery charges: ${TOWNS.map((town) => `${town} ${gbpText(map[town] ?? DEFAULT_DELIVERY_CHARGE_PENCE)}`).join(", ")} (free over £100).`,
++      );
++      ctx.invalidateQueries();
++      return { settings: toShopSettings(updated) };
++    },
++  }),
++
++  findMyReceipt: defineAction({
++    description:
++      "Simple Flow (2026-12-30), public with proof: a customer finds their receipt with their ORDER NUMBER plus the PHONE NUMBER they ordered with — both must match the order, so the receipt can never be pulled up by order number alone. Returns the receipt view: the itemised lines, the totals (delivery included), whether it is Paid or still to pay, the receipt number once a payment has been made, Madam's delivery day/time wording (or her set delivery slot) for a delivery order, and the collection address for a collection order. For an unpaid guest order it also returns the invoice payment link and id so the customer can pay from here — the link is only released against the matching phone number. Nothing is written; no email or text is sent (the shop's email is not connected — the receipt is shown here, on screen).",
++    request: z.object({
++      reference: z.string().trim().min(3).max(40),
++      phone: z.string().trim().min(7).max(30),
++    }),
++    response: z.object({
++      found: z.boolean(),
++      receipt: z
++        .object({
++          reference: z.string(),
++          receiptNumber: z.string().nullable(),
++          invoiceNumber: z.string().nullable(),
++          invoiceId: z.number().nullable(),
++          paymentLink: z.string().nullable(),
++          isGuest: z.boolean(),
++          customerName: z.string(),
++          fulfilment: z.string(),
++          deliveryTown: z.string(),
++          deliverySlot: z.string(),
++          deliveryInfo: z.string(),
++          collectionAddress: z.string(),
++          status: z.string(),
++          paymentStatus: z.string(),
++          items: z.array(orderItemSchema),
++          itemsPence: z.number(),
++          cuttingBoxes: z.number(),
++          cuttingPence: z.number(),
++          deliveryPence: z.number().nullable(),
++          totalPence: z.number(),
++          createdAt: z.string(),
++        })
++        .nullable(),
++    }),
++    async handler(ctx, args) {
++      const db = ctx.db<typeof schema>();
++      const [order] = await db
++        .select()
++        .from(schema.orders)
++        .where(eq(schema.orders.reference, args.reference.trim().toUpperCase()))
++        .limit(1);
++      if (!order) return { found: false, receipt: null };
++      let orderPhone = order.guestPhone;
++      let customerName = order.guestName || "Guest customer";
++      if (order.userId !== null) {
++        const [customer] = await db
++          .select()
++          .from(schema.users)
++          .where(eq(schema.users.id, order.userId))
++          .limit(1);
++        orderPhone = customer?.phone ?? "";
++        customerName = customer?.fullName ?? "Customer";
++      }
++      if (
++        normalisePhoneDigits(orderPhone) === "" ||
++        normalisePhoneDigits(orderPhone) !== normalisePhoneDigits(args.phone)
++      ) {
++        return { found: false, receipt: null };
++      }
++      const itemRows = await db
++        .select()
++        .from(schema.orderItems)
++        .where(eq(schema.orderItems.orderId, order.id))
++        .orderBy(asc(schema.orderItems.id));
++      const [latestReceipt] = await db
++        .select()
++        .from(schema.receipts)
++        .where(eq(schema.receipts.orderId, order.id))
++        .orderBy(desc(schema.receipts.id))
++        .limit(1);
++      const invoiceRows = await db
++        .select()
++        .from(schema.invoices)
++        .where(eq(schema.invoices.orderId, order.id))
++        .orderBy(desc(schema.invoices.version));
++      const currentInvoice =
++        invoiceRows.find((row) => row.status === "approved" || row.status === "sent") ??
++        invoiceRows[0] ??
++        null;
++      const settings = await ensureShopSettings(ctx);
++      return {
++        found: true,
++        receipt: {
++          reference: order.reference,
++          receiptNumber: latestReceipt?.number || null,
++          invoiceNumber: currentInvoice?.number ?? null,
++          invoiceId: currentInvoice?.id ?? null,
++          // The payment link is the guest's own credential and is only
++          // released here against their matching phone number, and only
++          // while the order is unpaid. Auto-account (2026-12-30): a
++          // guest-placed order keeps its link here even after it is
++          // linked to the guest's own auto-created account — it is
++          // still the same guest reaching their own order with the
++          // phone they ordered with. Orders placed while signed in
++          // never release their link here.
++          paymentLink:
++            (order.userId === null || isGuestPlacedOrder(order)) &&
++            order.paymentStatus !== "paid"
++              ? (currentInvoice?.paymentLink ?? null)
++              : null,
++          isGuest: order.userId === null || isGuestPlacedOrder(order),
++          customerName,
++          fulfilment: order.fulfilment,
++          deliveryTown: order.deliveryTown,
++          deliverySlot: order.deliverySlot,
++          deliveryInfo: settings.deliveryInfo,
++          collectionAddress: settings.collectionAddress,
++          status: order.status,
++          paymentStatus: order.paymentStatus,
++          items: itemRows.map((item) => ({
++            id: item.id,
++            productId: item.productId,
++            name: item.name,
++            quantity: item.quantity,
++            unitPricePence: item.unitPricePence,
++            lineTotalPence: item.lineTotalPence,
++          })),
++          itemsPence: order.itemsPence,
++          cuttingBoxes: order.cuttingBoxes,
++          cuttingPence: order.cuttingPence,
++          deliveryPence: order.deliveryPence,
++          totalPence: order.totalPence,
++          createdAt: order.createdAt.toISOString(),
++        },
++      };
++    },
++  }),
+ 
+   staffRecordDeliveryPayment: defineAction({
+     description:
+diff -ruN a/server/src/schema.ts b/server/src/schema.ts
+--- a/server/src/schema.ts	2026-12-30 18:50:47.061009950 +0000
++++ b/server/src/schema.ts	2026-12-30 18:50:47.064398617 +0000
+@@ -259,6 +259,18 @@
+   userId: integer("user_id"),
+   guestName: text("guest_name").notNull().default(""),
+   guestPhone: text("guest_phone").notNull().default(""),
++  // Simple Flow (2026-12-30): the address the customer gave at checkout.
++  // guestAddress is a guest's full address; deliveryAddress is a signed-in
++  // customer's address for THIS order (their account address is the
++  // fallback when it is empty). fulfilment is "delivery" or "collection":
++  // a collection order has no delivery charge, is flagged Collection for
++  // staff, and its receipt shows the shop's collection address instead of
++  // a delivery time. Older orders default to "delivery".
++  guestAddress: text("guest_address").notNull().default(""),
++  deliveryAddress: text("delivery_address").notNull().default(""),
++  fulfilment: text("fulfilment", { enum: ["delivery", "collection"] })
++    .notNull()
++    .default("delivery"),
+   reference: text("reference").notNull(),
+   status: text("status", {
+     enum: ["new", "confirmed", "packing", "out_for_delivery", "delivered", "cancelled"],
+@@ -802,6 +814,32 @@
+   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+     .notNull()
+     .$defaultFn(() => new Date()),
++});
++
++// Simple Flow shop settings (2026-12-30): a single row holding the three
++// things Madam sets for the simple checkout —
++//   collectionAddress: the address printed on a Collection order's
++//     receipt, where the customer comes to collect. The default is a
++//     clearly-marked placeholder for Madam to replace; it is NOT a real
++//     address and must never be presented as one.
++//   deliveryInfo: Madam's delivery day/time wording for receipts (for
++//     example "Deliveries go out Friday and Saturday of the delivery
++//     weekend"). Empty until Madam sets it.
++//   deliveryCharges: JSON map of delivery town -> charge in pence.
++//     Towns with no entry use the default £10 (1000). Free delivery on
++//     orders over £100 is a separate standing rule, not stored here.
++export const shopSettings = sqliteTable("shop_settings", {
++  id: integer("id").primaryKey({ autoIncrement: true }),
++  collectionAddress: text("collection_address")
++    .notNull()
++    .default(
++      "COLLECTION ADDRESS NOT SET YET — Madam: set the collection address in Staff → Shop settings (Simple Flow).",
++    ),
++  deliveryInfo: text("delivery_info").notNull().default(""),
++  deliveryCharges: text("delivery_charges").notNull().default("{}"),
++  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
++    .notNull()
++    .$defaultFn(() => new Date()),
+ });
+ 
+ export const emailAddresses = sqliteTable("email_addresses", {
 PATCHEOF
 echo "== PATCH (dry run) =="
 patch -p1 --fuzz=0 --batch --dry-run < /tmp/simple.patch || { echo "SIMPLE-STOP: patch dry run failed — server files differ from the expected baseline; backups kept, nothing changed"; exit 1; }
 echo "== PATCH (apply) =="
 patch -p1 --fuzz=0 --batch < /tmp/simple.patch || { echo "SIMPLE-STOP: patch failed mid-apply — restore from the .bak-simple backups"; exit 1; }
 grep -c "findMyReceipt" server/src/actions.ts
+grep -c "account_created_at_checkout" server/src/actions.ts
 grep -c "shopSettings" server/src/schema.ts
 
 echo "== MIGRATION 0042 =="
