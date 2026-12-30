@@ -53,7 +53,7 @@ cd /root/decena-shop/shop-app || { echo "SMTPSET-STOP: no shop dir"; exit 1; }
 echo "== CAPTURE CHECK (the value itself is never printed) =="
 CAP=/tmp/sp.txt
 if [ ! -f "$CAP" ]; then echo "SMTPSET-STOP: $CAP not found — the app password capture is missing; nothing changed"; exit 1; fi
-PASS=$(tr -d '[:space:]' < "$CAP")
+PASS=$(tr -d '[:space:]' < "$CAP" | tr 'A-Z' 'a-z')
 if [ -z "$PASS" ]; then echo "SMTPSET-STOP: $CAP is empty after removing spaces — nothing changed"; exit 1; fi
 if ! [[ "$PASS" =~ ^[a-z]{16}$ ]]; then echo "SMTPSET-STOP: captured value is not exactly 16 lowercase letters after removing spaces (shape error) — nothing changed"; exit 1; fi
 echo "capture shape OK: 16 lowercase letters"
